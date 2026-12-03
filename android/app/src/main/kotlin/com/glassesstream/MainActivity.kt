@@ -1,9 +1,15 @@
 package com.glassesstream
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.widget.*
 import android.view.SurfaceHolder
@@ -30,6 +36,7 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
@@ -39,6 +46,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var manager: WearablesManager
     private lateinit var cameraManager: CameraManager
     private lateinit var settingsManager: SettingsManager
+    private lateinit var voiceInvocations: VoiceInvocationsManager
+    private lateinit var speechManager: SpeechManager
+    private var sdkInitialized = false
+    private var listenRequested = false
+    private var feedbackSpeech: TextToSpeech? = null
+    private var feedbackSpeechReady = false
 
     private lateinit var serverHostInput: TextInputEditText
     private lateinit var wsTokenInput: TextInputEditText
@@ -91,6 +104,158 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(ContextCompat.getColor(context, R.color.background))
         }
+        val voiceStatus = TextView(this).apply { text = "Voice listening idle" }
+        val transcriptionText = TextView(this).apply { text = "No speech heard yet" }
+        val commandFeedback = TextView(this).apply { text = "No voice command received yet" }
+        val voiceStreamStatus = TextView(this).apply { text = "Media stream idle" }
+        val backendSpeechStatus = TextView(this).apply { text = "Backend messages offline" }
+        feedbackSpeech = TextToSpeech(this) { status ->
+            feedbackSpeechReady = status == TextToSpeech.SUCCESS
+            if (feedbackSpeechReady) feedbackSpeech?.language = Locale.getDefault()
+        }
+        feedbackSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String) = Unit
+            override fun onDone(utteranceId: String) {
+                if (utteranceId.startsWith("backend:")) {
+                    cameraManager.reportSpeakResult(utteranceId.removePrefix("backend:"), "played")
+                }
+            }
+            override fun onError(utteranceId: String) {
+                if (utteranceId.startsWith("backend:")) {
+                    cameraManager.reportSpeakResult(utteranceId.removePrefix("backend:"), "failed")
+                }
+            }
+        })
+        cameraManager.onControlStatus = { status ->
+            runOnUiThread { backendSpeechStatus.text = status }
+        }
+        cameraManager.onSpeakRequest = { id, text ->
+            runOnUiThread {
+                val audioManager = getSystemService(AudioManager::class.java)
+                val bluetoothOutput = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                }
+                if (!feedbackSpeechReady || !bluetoothOutput) {
+                    backendSpeechStatus.text = "Backend speech unavailable: glasses audio route or TTS missing"
+                    cameraManager.reportSpeakResult(id, "failed")
+                } else {
+                    val usage = if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    } else {
+                        AudioAttributes.USAGE_MEDIA
+                    }
+                    feedbackSpeech?.setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build())
+                    val result = feedbackSpeech?.speak(text, TextToSpeech.QUEUE_ADD, null, "backend:$id")
+                    backendSpeechStatus.text = "Playing backend message"
+                    if (result != TextToSpeech.SUCCESS) {
+                        backendSpeechStatus.text = "Backend speech failed"
+                        cameraManager.reportSpeakResult(id, "failed")
+                    }
+                }
+            }
+        }
+        val handleVoiceCommand: (VoiceCommand) -> Unit = { command ->
+            val feedback = when (command) {
+                VoiceCommand.DISCONNECT -> {
+                    stopListening()
+                    cameraManager.stopSession()
+                    "Disconnect heard. Glasses session stopped."
+                }
+                VoiceCommand.STOP_STREAMING -> {
+                    cameraManager.stopStreaming()
+                    "Stop streaming heard. Stream stopped."
+                }
+                VoiceCommand.STOP_AUDIO -> {
+                    if (cameraManager.stopVoiceStream()) {
+                        "Stop voice stream heard. Voice capture and upload stopped."
+                    } else {
+                        "Stop voice stream heard. No voice stream was active."
+                    }
+                }
+                VoiceCommand.STOP_VIDEO -> {
+                    if (cameraManager.stopCameraStream()) {
+                        "Stop camera stream heard. Camera and audio upload stopped."
+                    } else {
+                        "Stop camera stream heard. No camera stream was active."
+                    }
+                }
+                VoiceCommand.START_AUDIO -> {
+                    cameraManager.startVoiceStream()
+                    "Start voice stream heard. Checking glasses and backend."
+                }
+                VoiceCommand.START_VIDEO, VoiceCommand.START_AUDIO_VIDEO -> {
+                    cameraManager.startCameraVoiceStream()
+                    "Start camera stream heard. Checking glasses and backend."
+                }
+                VoiceCommand.UNKNOWN -> ""
+            }
+            if (feedback.isNotEmpty()) {
+                commandFeedback.text = feedback
+                Toast.makeText(this, feedback, Toast.LENGTH_SHORT).show()
+                speakFeedback(feedback)
+            }
+        }
+        speechManager = SpeechManager(
+            lifecycleScope,
+            { voiceStatus.text = it },
+            { transcript, isFinal ->
+                if (transcript.isNotBlank()) {
+                    android.util.Log.i("GlassesTranscript", "source=dat final=$isFinal text=$transcript")
+                    transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
+                }
+            },
+            onCommand = handleVoiceCommand,
+        )
+        cameraManager.onVoiceCommand = handleVoiceCommand
+        cameraManager.onStreamingTranscription = { transcript, isFinal ->
+            if (transcript.isNotBlank()) {
+                android.util.Log.i("GlassesTranscript", "source=stream final=$isFinal text=$transcript")
+            }
+            transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
+        }
+        voiceInvocations = VoiceInvocationsManager(lifecycleScope) {
+            voiceStatus.text = "App invocation received. Connecting to glasses..."
+            requestListening()
+        }
+        voiceInvocations.handleIntent(intent)
+        val voiceTab = ScrollView(this).apply {
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
+                addView(voiceStatus)
+            })
+        }
+        val voiceControls = voiceTab.getChildAt(0) as LinearLayout
+        voiceControls.addView(Button(this).apply {
+            text = "Listen"
+            setOnClickListener {
+                lifecycleScope.launch {
+                    val permission = Wearables.checkPermissionStatus(Permission.MICROPHONE)
+                    if (permission.getOrNull() == PermissionStatus.Granted ||
+                        requestWearablesPermission(Permission.MICROPHONE) == PermissionStatus.Granted
+                    ) {
+                        transcriptionText.text = "Waiting for speech..."
+                        requestListening()
+                    } else {
+                        voiceStatus.text = "Glasses microphone access denied"
+                    }
+                }
+            }
+        })
+        voiceControls.addView(TextView(this).apply { text = "Live transcription" })
+        voiceControls.addView(transcriptionText)
+        voiceControls.addView(commandFeedback)
+        voiceControls.addView(voiceStreamStatus)
+        voiceControls.addView(backendSpeechStatus)
+        voiceControls.addView(Button(this).apply {
+            text = "Stop listening and streaming"
+            setOnClickListener {
+                stopListening()
+                cameraManager.stopSession()
+                voiceStatus.text = "Voice listening idle"
+            }
+        })
 
         // Create TabLayout
         val tabLayout = TabLayout(this).apply {
@@ -99,11 +264,12 @@ class MainActivity : AppCompatActivity() {
                 ContextCompat.getColor(context, R.color.primary_light),
                 Color.WHITE
             )
-            tabMode = TabLayout.MODE_FIXED
+            tabMode = TabLayout.MODE_SCROLLABLE
             addTab(newTab().setText("Settings").setIcon(android.R.drawable.ic_menu_manage))
             addTab(newTab().setText("Devices").setIcon(android.R.drawable.ic_menu_info_details))
             addTab(newTab().setText("Stream").setIcon(android.R.drawable.ic_menu_camera))
             addTab(newTab().setText("Status").setIcon(android.R.drawable.ic_menu_view))
+            addTab(newTab().setText("Voice").setIcon(android.R.drawable.ic_btn_speak_now))
             mainLayout.addView(this)
         }
 
@@ -136,6 +302,7 @@ class MainActivity : AppCompatActivity() {
                     1 -> tabContentContainer.addView(devicesTab)
                     2 -> tabContentContainer.addView(streamTab)
                     3 -> tabContentContainer.addView(statusTab)
+                    4 -> tabContentContainer.addView(voiceTab)
                 }
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
@@ -160,6 +327,7 @@ class MainActivity : AppCompatActivity() {
         // Observe camera status updates
         lifecycleScope.launch {
             cameraManager.status.collect { status ->
+                voiceStreamStatus.text = status
                 cameraStatusText.text = "Camera: $status"
                 cameraStatusText.setBackgroundColor(when {
                     status.contains("✅") -> ContextCompat.getColor(this@MainActivity, R.color.success_light)
@@ -185,6 +353,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         checkAndRequestPermissions()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        voiceInvocations.handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        startListeningIfRequested()
+    }
+
+    override fun onStop() {
+        speechManager.stop()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        speechManager.stop()
+        feedbackSpeech?.shutdown()
+        feedbackSpeech = null
+        cameraManager.shutdown()
+        super.onDestroy()
+    }
+
+    private fun speakFeedback(message: String) {
+        if (!feedbackSpeechReady) return
+        val audioManager = getSystemService(AudioManager::class.java)
+        val bluetoothOutput = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+        if (!bluetoothOutput) return
+        feedbackSpeech?.setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+        )
+        feedbackSpeech?.speak(message, TextToSpeech.QUEUE_ADD, null, "command-feedback")
+    }
+
+    private fun requestListening() {
+        listenRequested = true
+        startListeningIfRequested()
+    }
+
+    private fun stopListening() {
+        listenRequested = false
+        speechManager.stop()
+    }
+
+    private fun startListeningIfRequested() {
+        if (sdkInitialized && listenRequested && lifecycle.currentState
+                .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        ) {
+            speechManager.start(cameraManager::startSession)
+        }
     }
 
     private fun createSettingsTab(): ScrollView {
@@ -552,6 +776,9 @@ class MainActivity : AppCompatActivity() {
     private fun initializeSDK() {
         statusText.text = "Initializing SDK..."
         manager.initialize()
+        sdkInitialized = true
+        voiceInvocations.start()
+        startListeningIfRequested()
         android.os.Handler(mainLooper).postDelayed({
             statusText.text = "✅ SDK Ready!\n\nTap CHECK DEVICES button to test."
             statusText.setBackgroundColor(ContextCompat.getColor(this, R.color.success_light))

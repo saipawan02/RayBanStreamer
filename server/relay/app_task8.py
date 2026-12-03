@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import struct
 import subprocess
 import sys
@@ -20,8 +21,10 @@ from collections import deque
 from pathlib import Path
 from typing import Optional, Deque
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, status
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query, status
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from uuid import UUID, uuid4
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,6 +47,97 @@ ffmpeg_processes: dict[str, subprocess.Popen] = {}
 session_pipes: dict[str, dict] = {}
 session_state: dict[str, dict] = {}
 ffmpeg_started: dict[str, bool] = {}  # Track if FFmpeg has been started
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+
+
+class ControlConnection:
+    def __init__(self, websocket: WebSocket):
+        self.websocket = websocket
+        self.send_lock = asyncio.Lock()
+        self.pending: dict[str, asyncio.Future[str]] = {}
+
+
+control_connections: dict[str, ControlConnection] = {}
+
+
+def valid_token(given: str | None) -> bool:
+    expected = os.environ.get("TELEMETRY_TOKEN", "")
+    return bool(expected) and given is not None and secrets.compare_digest(given, expected)
+
+
+def valid_session_id(session_id: str) -> bool:
+    try:
+        return str(UUID(session_id)) == session_id
+    except ValueError:
+        return False
+
+
+@app.get("/control/sessions")
+async def control_sessions():
+    return {"sessions": list(control_connections)}
+
+
+@app.post("/control/{session_id}/speak")
+async def speak_to_session(session_id: str, request: SpeakRequest):
+    if not valid_session_id(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
+    connection = control_connections.get(session_id)
+    if connection is None:
+        raise HTTPException(status_code=409, detail="App is not connected")
+    if len(connection.pending) >= 5:
+        raise HTTPException(status_code=429, detail="Too many pending messages")
+    message_id = str(uuid4())
+    result = asyncio.get_running_loop().create_future()
+    connection.pending[message_id] = result
+    try:
+        async with connection.send_lock:
+            await connection.websocket.send_json({"type": "speak", "id": message_id, "text": request.text})
+        playback_status = await asyncio.wait_for(result, timeout=45)
+        if playback_status != "played":
+            raise HTTPException(status_code=502, detail="App could not play the message")
+        return {"id": message_id, "status": playback_status}
+    except asyncio.TimeoutError as error:
+        raise HTTPException(status_code=504, detail="Playback acknowledgement timed out") from error
+    except (WebSocketDisconnect, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail="App disconnected") from error
+    finally:
+        connection.pending.pop(message_id, None)
+
+
+@app.websocket("/control/{session_id}")
+async def control_websocket(websocket: WebSocket, session_id: str, token: str = Query(...)):
+    if not valid_session_id(session_id) or not valid_token(token):
+        await websocket.close(code=1008, reason="Invalid session or token")
+        return
+    if session_id in control_connections:
+        await websocket.close(code=1008, reason="Session already connected")
+        return
+    await websocket.accept()
+    connection = ControlConnection(websocket)
+    control_connections[session_id] = connection
+    log.info("Control connected for session %s", session_id)
+    try:
+        while True:
+            payload = await websocket.receive_json()
+            if not isinstance(payload, dict) or payload.get("type") != "speak_result":
+                continue
+            message_id = payload.get("id")
+            playback_status = payload.get("status")
+            pending = connection.pending.get(message_id) if isinstance(message_id, str) else None
+            if pending is not None and not pending.done() and playback_status in ("played", "failed"):
+                pending.set_result(playback_status)
+    except (WebSocketDisconnect, ValueError):
+        pass
+    finally:
+        if control_connections.get(session_id) is connection:
+            control_connections.pop(session_id, None)
+        for pending in connection.pending.values():
+            if not pending.done():
+                pending.set_result("failed")
+        log.info("Control disconnected for session %s", session_id)
 
 # Task 8: Independent queues for audio and video
 video_queues: dict[str, Deque] = {}
@@ -80,14 +174,27 @@ async def health():
 async def media_websocket(
     websocket: WebSocket,
     session_id: str,
-    token: str = Query(...)
+    token: str = Query(...),
+    mode: str = Query("camera"),
+    sample_rate: int = Query(48000),
 ):
     """
     Receive binary video/audio frames and relay to FFmpeg
     """
 
+    if not valid_token(token) or not valid_session_id(session_id):
+        await websocket.close(code=1008, reason="Invalid session or token")
+        return
+    if mode not in ("camera", "audio") or sample_rate not in (16000, 44100, 48000):
+        await websocket.close(code=1008, reason="Unsupported media mode or sample rate")
+        return
+    if mode == "audio":
+        await audio_only_websocket(websocket, session_id, sample_rate)
+        return
+
     await websocket.accept()
     add_event(session_id, "websocket_accepted")
+    session_state[session_id]['audio_sample_rate'] = sample_rate
 
     log.info("=" * 70)
     log.info(f"PHASE 2 TASK 8: Reliable Audio + Video Startup (Delayed FFmpeg)")
@@ -169,7 +276,7 @@ async def media_websocket(
                     if not ffmpeg_started.get(session_id):
                         log.info(f"[{session_id[:8]}] Starting FFmpeg with first video frame available...")
                         add_event(session_id, "ffmpeg_start_requested")
-                        ffmpeg = await start_ffmpeg(session_id)
+                        ffmpeg = await start_ffmpeg(session_id, sample_rate)
                         if ffmpeg:
                             ffmpeg_processes[session_id] = ffmpeg
                             ffmpeg_started[session_id] = True
@@ -273,6 +380,56 @@ async def media_websocket(
         log.info(f"Session {session_id[:8]} ended. Received {frames_received} frames total")
 
 
+async def audio_only_websocket(websocket: WebSocket, session_id: str, sample_rate: int):
+    """Publish an explicitly selected PCM-only session without a video input."""
+    await websocket.accept()
+    process = None
+    stderr_file = None
+    frames = 0
+    try:
+        while True:
+            data = await websocket.receive_bytes()
+            if len(data) < 16:
+                continue
+            stream_type, _, _, _, payload_len = struct.unpack('<BBHqI', data[:16])
+            payload = data[16:]
+            if stream_type != 2 or payload_len != len(payload) or not payload:
+                await websocket.close(code=1008, reason="Expected PCM audio frames")
+                break
+            if process is None:
+                stderr_file = open(f'/tmp/ffmpeg_{session_id[:8]}_audio.log', 'w')
+                process = subprocess.Popen(
+                    [
+                        'ffmpeg', '-hide_banner', '-loglevel', 'warning',
+                        '-f', 's16le', '-ar', str(sample_rate), '-ac', '1', '-i', 'pipe:0',
+                        '-map', '0:a:0', '-c:a', 'aac', '-b:a', '96k',
+                        '-f', 'flv', 'rtmp://127.0.0.1:1935/glasses',
+                    ],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file,
+                    bufsize=0,
+                )
+                ffmpeg_processes[session_id] = process
+            await asyncio.to_thread(process.stdin.write, payload)
+            frames += 1
+    except WebSocketDisconnect:
+        pass
+    except (BrokenPipeError, OSError) as error:
+        log.error("Audio-only relay failed for %s: %s", session_id, error)
+    finally:
+        if process is not None:
+            ffmpeg_processes.pop(session_id, None)
+            if process.stdin is not None:
+                process.stdin.close()
+            try:
+                await asyncio.to_thread(process.wait, timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                await asyncio.to_thread(process.wait)
+        if stderr_file is not None:
+            stderr_file.close()
+        log.info("Audio-only session %s ended after %d frames", session_id, frames)
+
+
 def video_writer_loop(session_id: str):
     """Background thread to write video frames to FIFO"""
     log.info(f"[{session_id[:8]}] Video writer thread started (waiting for FFmpeg)")
@@ -362,7 +519,7 @@ def audio_writer_loop(session_id: str):
 
         # Calculate silence samples needed
         samples_per_chunk = 1024  # ~21ms at 48kHz
-        total_samples_needed = int(AUDIO_PRIME_DURATION_SEC * AUDIO_SAMPLE_RATE)
+        total_samples_needed = int(AUDIO_PRIME_DURATION_SEC * state.get('audio_sample_rate', AUDIO_SAMPLE_RATE))
         samples_sent = 0
 
         # Generate and write silence
@@ -444,7 +601,7 @@ def audio_writer_loop(session_id: str):
     add_event(session_id, f"audio_writer_stopped ({frames_written} frames)")
 
 
-async def start_ffmpeg(session_id: str) -> Optional[subprocess.Popen]:
+async def start_ffmpeg(session_id: str, sample_rate: int = AUDIO_SAMPLE_RATE) -> Optional[subprocess.Popen]:
     """
     Start FFmpeg with enhanced probe settings for dual-input processing
     """
@@ -482,7 +639,7 @@ async def start_ffmpeg(session_id: str) -> Optional[subprocess.Popen]:
         '-i', video_pipe,
         # Audio input
         '-f', 's16le',
-        '-ar', '48000',
+        '-ar', str(sample_rate),
         '-ac', '1',
         '-i', audio_pipe,
         # Explicit stream mapping

@@ -1,6 +1,8 @@
 package com.glassesstream
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -17,6 +19,7 @@ import com.glassesstream.model.Event
 import com.glassesstream.model.EventNames
 import com.glassesstream.model.Settings
 import com.glassesstream.uplink.MediaUplink
+import com.glassesstream.uplink.ControlUplink
 import com.glassesstream.uplink.TelemetryUplink
 import com.glassesstream.util.Clocks
 import com.glassesstream.util.SystemClocks
@@ -44,6 +47,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import com.glassesstream.uplink.MediaUplink.ConnectionState
+import androidx.core.content.ContextCompat
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
@@ -74,12 +81,14 @@ class CameraManager(
     private var videoPipeline: VideoPipeline? = null
     private var telemetryUplink: TelemetryUplink? = null
     private var mediaUplink: MediaUplink? = null
+    private var controlUplink: ControlUplink? = null
 
     // Collector jobs for proper cancellation
     private var videoCollectorJob: kotlinx.coroutines.Job? = null
     private var audioCollectorJob: kotlinx.coroutines.Job? = null
     private var audioPipelineJob: kotlinx.coroutines.Job? = null
     private var videoPipelineJob: kotlinx.coroutines.Job? = null
+    private var startStreamingJob: kotlinx.coroutines.Job? = null
 
     private val _status = MutableStateFlow<String>("Ready to stream")
     val status: StateFlow<String> = _status.asStateFlow()
@@ -106,12 +115,29 @@ class CameraManager(
     private var audioManager: AudioManager? = null
     private var audioRecord: AudioRecord? = null
     private var hfpConfigured = false
+    private var voiceOnly = false
+    private var voiceCamera = false
+    var onVoiceCommand: ((VoiceCommand) -> Unit)? = null
+    var onStreamingTranscription: ((String, Boolean) -> Unit)? = null
+    var onSpeakRequest: ((String, String) -> Unit)? = null
+    var onControlStatus: ((String) -> Unit)? = null
 
-    init {
-        // Initialize telemetry uplink if server is configured
-        if (settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
-            initializeTelemetry()
-        }
+    fun reportSpeakResult(id: String, status: String) {
+        controlUplink?.reportResult(id, status)
+    }
+
+    private fun startControl() {
+        if (controlUplink != null || settings.serverHost.isBlank() || settings.wsToken.isBlank()) return
+        controlUplink = ControlUplink(
+            settings.serverHost, settings.wsToken, sessionId, coroutineScope,
+            onSpeak = { id, text -> onSpeakRequest?.invoke(id, text) },
+            onStatus = { status -> onControlStatus?.invoke(status) },
+        ).also { it.start() }
+    }
+
+    private fun stopControl() {
+        controlUplink?.stop()
+        controlUplink = null
     }
 
     /**
@@ -126,16 +152,15 @@ class CameraManager(
         mediaUplink?.stop()
         telemetryUplink = null
         mediaUplink = null
+        stopControl()
 
         // Update settings
         settings = newSettings
 
-        // Reinitialize uplinks if configured
-        if (settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
+        if (session?.state?.value == DeviceSessionState.STARTED) startControl()
+
+        if (_isStreaming.value && settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
             initializeTelemetry()
-            Log.i(TAG, "Settings updated and uplinks reinitialized")
-        } else {
-            Log.w(TAG, "Settings updated but server not configured")
         }
     }
 
@@ -150,7 +175,7 @@ class CameraManager(
         Log.i(TAG, "Telemetry uplink initialized for session $sessionId")
     }
 
-    private fun initializeMediaUplink() {
+    private fun initializeMediaUplink(mode: String = "camera", sampleRate: Int = settings.audioSampleRate) {
         if (settings.serverHost.isEmpty()) {
             Log.w(TAG, "Server host not configured - media upload disabled")
             return
@@ -160,10 +185,94 @@ class CameraManager(
             serverHost = settings.serverHost,
             token = settings.wsToken,
             sessionId = sessionId,
-            scope = coroutineScope
+            scope = coroutineScope,
+            mode = mode,
+            audioSampleRate = sampleRate,
         )
         mediaUplink?.start()
         Log.i(TAG, "Media uplink initialized for session $sessionId")
+    }
+
+    fun startVoiceStream() {
+        if (stream != null || voiceOnly || startStreamingJob?.isActive == true) return
+        if (session?.state?.value != DeviceSessionState.STARTED) {
+            _status.value = "Glasses session is not ready"
+            return
+        }
+        if (settings.serverHost.isBlank() || settings.wsToken.isBlank()) {
+            _status.value = "Configure the backend host and token first"
+            return
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            _status.value = "Grant Android microphone access first"
+            return
+        }
+        startStreamingJob = coroutineScope.launch {
+            voiceOnly = true
+            uploadVideo = false
+            uploadAudio = true
+            val offlineRecognizer = try {
+                OfflineStopRecognizer.load(context)
+            } catch (error: Exception) {
+                voiceOnly = false
+                _status.value = "Voice stream failed: offline speech model unavailable"
+                return@launch
+            }
+            initializeMediaUplink("audio", 16000)
+            val uplink = mediaUplink
+            val ready = uplink != null && withTimeoutOrNull(10_000) {
+                uplink.state.first { it == ConnectionState.Connected || it is ConnectionState.Error }
+            } == ConnectionState.Connected
+            if (!ready || !configureHfpAudio()) {
+                offlineRecognizer.close()
+                stopStreaming()
+                _status.value = if (ready) {
+                    "Voice stream failed: glasses call audio route unavailable"
+                } else {
+                    "Voice stream failed: backend media connection unavailable"
+                }
+                return@launch
+            }
+            if (!startHfpAudioCapture(offlineRecognizer)) {
+                offlineRecognizer.close()
+                stopStreaming()
+                _status.value = "Voice stream failed: glasses microphone capture unavailable"
+                return@launch
+            }
+            _isStreaming.value = true
+            _status.value = "Uploading glasses microphone audio"
+        }
+    }
+
+    fun startCameraVoiceStream() {
+        if (stream != null || voiceOnly || startStreamingJob?.isActive == true) return
+        if (session?.state?.value != DeviceSessionState.STARTED) {
+            _status.value = "Glasses session is not ready"
+            return
+        }
+        if (settings.serverHost.isBlank() || settings.wsToken.isBlank()) {
+            _status.value = "Configure the backend host and token first"
+            return
+        }
+        voiceCamera = true
+        uploadVideo = true
+        uploadAudio = true
+        uploadImu = false
+        startStreaming()
+    }
+
+    fun stopVoiceStream(): Boolean {
+        if (!voiceOnly) return false
+        stopStreaming()
+        return true
+    }
+
+    fun stopCameraStream(): Boolean {
+        if (stream == null && !voiceCamera) return false
+        stopStreaming()
+        return true
     }
 
     private suspend fun emitEvent(eventName: String, detail: kotlinx.serialization.json.JsonObject? = null) {
@@ -208,10 +317,10 @@ class CameraManager(
         Log.i(TAG, "HEVC decoder stopped")
     }
 
-    fun startSession() {
-        if (session != null) {
+    fun startSession(): DeviceSession? {
+        session?.let {
             Log.i(TAG, "Session already active")
-            return
+            return it
         }
 
         _status.value = "Creating session..."
@@ -229,10 +338,26 @@ class CameraManager(
                         when (state) {
                             DeviceSessionState.STARTED -> {
                                 _status.value = "✅ Session active - ready to stream"
+                                startControl()
+                            }
+                            DeviceSessionState.PAUSED -> {
+                                stopControl()
+                                if (stream != null || voiceOnly || startStreamingJob?.isActive == true) {
+                                    stopStreaming()
+                                }
+                                _status.value = "Session paused - waiting for glasses"
+                            }
+                            DeviceSessionState.STOPPING -> {
+                                stopControl()
+                                if (stream != null || voiceOnly || startStreamingJob?.isActive == true) {
+                                    stopStreaming()
+                                }
+                                _status.value = "Session stopping"
                             }
                             DeviceSessionState.STOPPED -> {
+                                stopControl()
                                 _status.value = "Session stopped"
-                                cleanup()
+                                if (session === created) cleanup()
                             }
                             else -> {
                                 _status.value = "Session: $state"
@@ -256,6 +381,7 @@ class CameraManager(
                 Log.e(TAG, "Failed to create session: ${error.description}")
                 _status.value = "❌ Failed to create session: ${error.description}"
             }
+        return session
     }
 
     /**
@@ -319,7 +445,7 @@ class CameraManager(
      * - Android 10+ (API 29+): Legacy Bluetooth SCO
      */
     private suspend fun configureHfpAudio(): Boolean {
-        if (!settings.audioEnabled) return true
+        if (!settings.audioEnabled && !voiceOnly) return true
         if (hfpConfigured) return true
 
         try {
@@ -387,16 +513,17 @@ class CameraManager(
     /**
      * Start capturing audio via HFP using AudioRecord
      */
-    private fun startHfpAudioCapture() {
-        if (!settings.audioEnabled || !hfpConfigured) return
+    private fun startHfpAudioCapture(offlineRecognizer: OfflineStopRecognizer? = null): Boolean {
+        if ((!settings.audioEnabled && !voiceOnly) || !hfpConfigured) return false
 
         try {
-            val sampleRate = settings.audioSampleRate
+            val sampleRate = if (voiceOnly) 16000 else settings.audioSampleRate
             val channelConfig = if (settings.audioChannels == 1)
                 AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
 
             val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            if (bufferSize <= 0) return false
 
             audioRecord = AudioRecord(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -407,35 +534,50 @@ class CameraManager(
             )
 
             audioRecord?.startRecording()
+            if (audioRecord?.recordingState != AudioRecord.RECORDSTATE_RECORDING) return false
             Log.i(TAG, "HFP AudioRecord started: $sampleRate Hz, buffer=$bufferSize")
 
             // Capture audio in background
             coroutineScope.launch(Dispatchers.IO) {
                 val buffer = ByteArray(bufferSize)
                 var frameCount = 0
+                try {
+                    while (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        val bytesRead = audioRecord?.read(buffer, 0, buffer.size) ?: 0
 
-                while (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    val bytesRead = audioRecord?.read(buffer, 0, buffer.size) ?: 0
+                        if (bytesRead > 0) {
+                            frameCount++
+                            if (frameCount <= 5 || frameCount % 50 == 0) {
+                                Log.i(TAG, "HFP audio frame $frameCount: $bytesRead bytes (PCM)")
+                            }
 
-                    if (bytesRead > 0) {
-                        frameCount++
-                        if (frameCount <= 5 || frameCount % 50 == 0) {
-                            Log.i(TAG, "HFP audio frame $frameCount: $bytesRead bytes (PCM)")
-                        }
-
-                        // Send raw PCM audio directly to MediaUplink
-                        // Note: This sends PCM, not AAC - relay server needs to handle this
-                        if (uploadAudio) {
-                            val presentationTimeUs = System.nanoTime() / 1000
-                            mediaUplink?.sendAudioFrame(buffer.copyOf(bytesRead), presentationTimeUs)
+                            if (uploadAudio) {
+                                val presentationTimeUs = System.nanoTime() / 1000
+                                mediaUplink?.sendAudioFrame(buffer.copyOf(bytesRead), presentationTimeUs)
+                            }
+                            val command = offlineRecognizer?.accept(buffer, bytesRead) { text, isFinal ->
+                                coroutineScope.launch(Dispatchers.Main) {
+                                    onStreamingTranscription?.invoke(text, isFinal)
+                                }
+                            }
+                            if (command != null && command != VoiceCommand.UNKNOWN && voiceOnly) {
+                                coroutineScope.launch(Dispatchers.Main) { onVoiceCommand?.invoke(command) }
+                                break
+                            }
                         }
                     }
+                } catch (error: Exception) {
+                    Log.e(TAG, "HFP audio capture interrupted", error)
+                } finally {
+                    offlineRecognizer?.close()
                 }
                 Log.i(TAG, "HFP audio capture stopped after $frameCount frames")
             }
+            return true
 
         } catch (e: Exception) {
             Log.e(TAG, "Error starting HFP audio capture: $e", e)
+            return false
         }
     }
 
@@ -447,15 +589,28 @@ class CameraManager(
             return
         }
 
-        if (stream != null) {
+        if (stream != null || voiceOnly || startStreamingJob?.isActive == true) {
             Log.i(TAG, "Stream already active")
             return
         }
 
         // Check DAT permissions before starting
-        coroutineScope.launch {
+        startStreamingJob = coroutineScope.launch {
             if (!checkDatPermissions()) {
                 return@launch
+            }
+
+            if (voiceCamera) {
+                initializeMediaUplink()
+                val uplink = mediaUplink
+                val ready = uplink != null && withTimeoutOrNull(10_000) {
+                    uplink.state.first { it == ConnectionState.Connected || it is ConnectionState.Error }
+                } == ConnectionState.Connected
+                if (!ready) {
+                    stopStreaming()
+                    _status.value = "Camera stream failed: backend media connection unavailable"
+                    return@launch
+                }
             }
 
             // For initial DAT audio testing, HFP is disabled by default
@@ -539,7 +694,7 @@ class CameraManager(
                 frameRate = settings.frameRate,
                 compressVideo = true,  // HEVC compressed
                 // Try in-stream audio with SDK 1.1.0
-                audioCodec = if (settings.audioEnabled) {
+                audioCodec = if (settings.audioEnabled || voiceCamera) {
                     AudioCodec.PCM(
                         sampleRate = when (settings.audioSampleRate) {
                             16000 -> AudioSampleRate.RATE_16000
@@ -555,6 +710,9 @@ class CameraManager(
             )
         )
         .onSuccess { addedCamera ->
+            if (settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
+                initializeTelemetry()
+            }
             camera = addedCamera
             val addedStream = addedCamera.stream
             stream = addedStream
@@ -591,7 +749,7 @@ class CameraManager(
             }
 
             // Initialize media uplink
-            initializeMediaUplink()
+            if (mediaUplink == null) initializeMediaUplink()
 
             // Always start video pipeline (from glasses to phone)
             videoPipeline = VideoPipeline(context, sessionId, coroutineScope)
@@ -854,6 +1012,10 @@ class CameraManager(
     }
 
     fun stopStreaming() {
+        voiceOnly = false
+        voiceCamera = false
+        startStreamingJob?.cancel()
+        startStreamingJob = null
         Log.i(TAG, "[DAT_CAMERA] Stopping streaming")
         _status.value = "Stopping stream..."
 
@@ -891,6 +1053,8 @@ class CameraManager(
         videoPipeline = null
 
         // Stop uplinks
+        telemetryUplink?.stop()
+        telemetryUplink = null
         mediaUplink?.stop()
         mediaUplink = null
 
@@ -913,9 +1077,10 @@ class CameraManager(
     fun stopSession() {
         Log.i(TAG, "Stopping session")
         _status.value = "Stopping session..."
+        stopControl()
 
         // Stop streaming first if active
-        if (_isStreaming.value) {
+        if (stream != null || startStreamingJob?.isActive == true) {
             stopStreaming()
         }
 
@@ -929,6 +1094,9 @@ class CameraManager(
     }
 
     private fun cleanup() {
+        stopControl()
+        startStreamingJob?.cancel()
+        startStreamingJob = null
         Log.i(TAG, "[DAT_CAMERA] Starting cleanup")
 
         // Cancel all collector jobs
@@ -955,6 +1123,8 @@ class CameraManager(
         videoPipeline = null
 
         // Stop uplinks
+        telemetryUplink?.stop()
+        telemetryUplink = null
         mediaUplink?.stop()
         mediaUplink = null
 
@@ -973,8 +1143,7 @@ class CameraManager(
     }
 
     fun shutdown() {
+        session?.stop()
         cleanup()
-        telemetryUplink?.stop()
-        telemetryUplink = null
     }
 }

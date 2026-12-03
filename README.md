@@ -68,8 +68,35 @@ hostname -I | awk '{print $1}'
 The app will automatically connect to:
 - Telemetry (IMU): `ws://192.168.1.28:8000/ingest/<session_id>`
 - Media (Video): `ws://192.168.1.28:8001/media/<session_id>`
+- Backend speech control: `ws://192.168.1.28:8001/control/<session_id>` while the glasses session is active
 
 **Note:** Your phone and laptop must be on the same WiFi network.
+
+### Speak a backend message in the glasses
+
+Start a glasses session in the app and check that Voice shows **Backend messages connected**. The control connection works even when media streaming is off. From this computer:
+
+```bash
+curl http://localhost:8001/control/sessions
+curl -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello from the backend"}' \
+  http://localhost:8001/control/SESSION_ID/speak
+```
+
+Replace `SESSION_ID` with a UUID from the first response. The POST waits for Android text-to-speech to finish and returns `played`. It returns `409` when the app is offline and an error if Android cannot play the message. Pair the glasses as the phone's Bluetooth audio output before testing.
+
+### Monitor a live voice or camera stream
+
+Start the backend with `./start-all.sh`, connect the phone through ADB, then run:
+
+```bash
+./tools/live_stream_test.py
+```
+
+In the app, tap **Voice → Listen** and start a voice or camera stream. The script waits for the MediaMTX `glasses` path, inspects its audio and video tracks, and launches `ffplay -rtsp_transport tcp rtsp://localhost:8554/glasses` for camera streams or the same command with `-nodisp` for audio-only streams. It sends one random backend speech sentence per stream, prints microphone transcriptions from `GlassesTranscript` logcat entries, and saves phone, relay, telemetry, MediaMTX, and ffplay logs under `data/live-tests/`. Press Ctrl-C to stop the monitor. Speech recognition may omit playback from the glasses because of echo cancellation; speak a separate test phrase to verify the transcript path.
+
+For wake-word robot control from the laptop's RTSP transcription, see [TonyPi Voice Agent](tonypie/README.md).
 
 ### 4. Stream from Glasses
 

@@ -34,7 +34,9 @@ class MediaUplink(
     private val serverHost: String,
     private val token: String,
     private val sessionId: String,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val mode: String = "camera",
+    private val audioSampleRate: Int = 48000,
 ) {
     private val TAG = "MediaUplink"
 
@@ -79,9 +81,9 @@ class MediaUplink(
 
         // Determine protocol based on host
         val protocol = if (serverHost.contains(".trycloudflare.com")) "wss" else "ws"
-        val url = "$protocol://$serverHost:8001/media/$sessionId?token=$token"
+        val url = "$protocol://$serverHost:8001/media/$sessionId?token=$token&mode=$mode&sample_rate=$audioSampleRate"
 
-        Log.i(TAG, "Connecting to $url")
+        Log.i(TAG, "Connecting to media endpoint in $mode mode")
 
         val request = Request.Builder()
             .url(url)
