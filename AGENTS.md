@@ -9,7 +9,7 @@
 ## Build and Development Commands
 
 - `./start-all.sh` starts the local streaming stack. Use `./check-services.sh` to check it and `./stop-all.sh` to shut it down.
-- `cd android && ./gradlew assembleDebug testDebugUnitTest` builds the debug APK and runs JVM unit tests. Run `./gradlew installDebug` from `android/` to install on an ADB-connected device. A fresh checkout needs the ignored Gradle wrapper JAR or a compatible local Gradle installation.
+- `cd android && ./gradlew assembleDebug testDebugUnitTest` builds the debug APK and runs JVM unit tests. Run `./gradlew installDebug` from `android/` to install on an ADB-connected device.
 - From each of `server/telemetry/` and `gpu/`, run `python -m pip install -e '.[dev]'` in a virtual environment, then `python -m pytest -q`.
 - Run `ruff check server gpu tools` from the repository root to lint Python code.
 
