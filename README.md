@@ -4,6 +4,8 @@ Stream video, audio, and IMU data from Ray-Ban Meta glasses to a GPU server for 
 
 ## System Overview
 
+For a component-by-component explanation of the live data paths, storage, and robot agent, see [Project Components and Connections](refdocs/PROJECT-OVERVIEW.md).
+
 ```
 Ray-Ban Meta Glasses (via Bluetooth)
          ↓
