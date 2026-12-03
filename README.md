@@ -96,7 +96,7 @@ Start the backend with `./start-all.sh`, connect the phone through ADB, then run
 
 In the app, tap **Voice → Listen** and start a voice or camera stream. The script waits for the MediaMTX `glasses` path, inspects its audio and video tracks, and launches `ffplay -rtsp_transport tcp rtsp://localhost:8554/glasses` for camera streams or the same command with `-nodisp` for audio-only streams. It sends one random backend speech sentence per stream, prints microphone transcriptions from `GlassesTranscript` logcat entries, and saves phone, relay, telemetry, MediaMTX, and ffplay logs under `data/live-tests/`. Press Ctrl-C to stop the monitor. Speech recognition may omit playback from the glasses because of echo cancellation; speak a separate test phrase to verify the transcript path.
 
-For wake-word robot control from the laptop's RTSP transcription, see [TonyPi Voice Agent](tonypie/README.md).
+For wake-word robot control from the laptop's RTSP transcription, see [Voice Agent](voice_agent/README.md).
 
 ### 4. Stream from Glasses
 

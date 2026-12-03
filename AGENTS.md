@@ -5,13 +5,15 @@
 - `android/app/src/main/kotlin/com/glassesstream/` contains the Kotlin app, including capture pipelines and media and telemetry uplinks. Android resources live in `android/app/src/main/res/`.
 - `server/telemetry/app/` receives IMU samples and events. `server/relay/` handles the FFmpeg media relay, and `server/mediamtx/` contains ingest and recording configuration. `start-all.sh` launches `server/relay/app_task8.py`.
 - `gpu/glasses_reader/` provides session readers, synchronization, and calibration. `tools/` contains synthetic publishers and capture checks. See `refdocs/TECH-01-architecture-and-contracts.md` for shared protocol contracts.
+- `voice_agent/` contains the voice runtime and tests. `voice_agent/skills/tonypi/` contains robot instructions, tools, and Watchtower Lite assets.
 
 ## Build and Development Commands
 
 - `./start-all.sh` starts the local streaming stack. Use `./check-services.sh` to check it and `./stop-all.sh` to shut it down.
 - `cd android && ./gradlew assembleDebug testDebugUnitTest` builds the debug APK and runs JVM unit tests. Run `./gradlew installDebug` from `android/` to install on an ADB-connected device.
 - From each of `server/telemetry/` and `gpu/`, run `python -m pip install -e '.[dev]'` in a virtual environment, then `python -m pytest -q`.
-- Run `ruff check server gpu tools` from the repository root to lint Python code.
+- Run `ruff check .` from each Python package directory to use its Ruff configuration.
+- From `voice_agent/`, install dependencies with `python -m pip install -r requirements.txt` and run `python -m unittest discover -s tests`.
 
 ## Coding Style
 
@@ -19,7 +21,7 @@ Use four-space indentation, Python 3.11+ with type hints and `snake_case`, and o
 
 ## Testing
 
-Put Python regressions in `server/telemetry/tests/` or `gpu/tests/` using `test_*.py` files and `test_*` functions. For Android capture changes, run the mock-device workflow and record applicable checks from `refdocs/TECH-06-testing-and-operations.md`.
+Put pytest regressions in `server/telemetry/tests/` or `gpu/tests/` using `test_*.py` files and `test_*` functions. Put Android JUnit 4 tests in `android/app/src/test/kotlin/` and name classes `*Test`. For Android capture changes, run the mock-device workflow and record applicable checks from `refdocs/TECH-06-testing-and-operations.md`.
 
 ## Commits and Pull Requests
 

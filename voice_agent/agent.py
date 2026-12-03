@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Laptop voice agent: glasses RTSP audio -> Gemini tools -> TonyPi -> glasses TTS."""
+"""Glasses voice agent with registered skills and spoken feedback."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import queue
 import re
 import select
-import socket
 import subprocess
 import sys
 import threading
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from vision import capture_frame
 
 ROOT = Path(__file__).resolve().parents[1]
 RTSP_URL = "rtsp://localhost:8554/glasses"
@@ -26,74 +25,6 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 MODEL_PATH = ROOT / "android/app/src/main/assets/model-en-us"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
 PUNCTUATION = re.compile(r"[^a-z0-9 ]+")
-SPOKEN_COMMANDS = (
-    "connect tony pie",
-    "disconnect tony pie",
-    "move forward",
-    "go forward",
-    "move backward",
-    "go backward",
-    "turn left",
-    "turn right",
-    "stand",
-    "stop",
-    "stop robot",
-    "wave",
-    "what robot is connected",
-    "robot status",
-)
-SPEECH_GRAMMAR = json.dumps(
-    [
-        "hey glasses",
-        *SPOKEN_COMMANDS,
-        *(f"hey glasses {item}" for item in SPOKEN_COMMANDS),
-        "[unk]",
-    ]
-)
-ACTION_NAMES = {
-    "forward": "go_forward",
-    "backward": "back_fast",
-    "turn_left": "turn_left",
-    "turn_right": "turn_right",
-    "stand": "stand",
-    "wave": "wave",
-}
-MOVING = {"forward", "backward", "turn_left", "turn_right"}
-TOOLS = [
-    {
-        "type": "function",
-        "name": "connect_tonypi",
-        "description": "Select and connect to TonyPi.",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    {
-        "type": "function",
-        "name": "disconnect_tonypi",
-        "description": "Stop and forget TonyPi.",
-        "parameters": {"type": "object", "properties": {}},
-    },
-    {
-        "type": "function",
-        "name": "robot_action",
-        "description": "Perform one allowlisted TonyPi action. Use stand for stop.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": list(ACTION_NAMES),
-                }
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "type": "function",
-        "name": "robot_status",
-        "description": "Report which robot is selected.",
-        "parameters": {"type": "object", "properties": {}},
-    },
-]
 
 
 def get_json(url: str, timeout: float = 3) -> dict[str, Any]:
@@ -103,7 +34,7 @@ def get_json(url: str, timeout: float = 3) -> dict[str, Any]:
 
 def load_local_env() -> None:
     """Load an ignored, local key file without printing its contents."""
-    path = ROOT / "tonypie/.env"
+    path = Path(__file__).resolve().parent / ".env"
     if not path.is_file():
         return
     for line in path.read_text().splitlines():
@@ -118,21 +49,22 @@ def normalize(text: str) -> str:
 class GeminiRouter:
     def __init__(self, api_key: str, model: str):
         if not api_key:
-            raise ValueError("Set GEMINI_API_KEY in the environment or tonypie/.env")
+            raise ValueError("Set GEMINI_API_KEY in the environment or voice_agent/.env")
         self.api_key = api_key
         self.model = model
 
     def choose(
-        self, command: str, connected: bool
+        self, command: str, skill
     ) -> tuple[str, dict[str, Any]] | None:
         prompt = (
-            "Route this spoken robot request to exactly one declared function. "
-            "TonyPi is the only configured robot. Never invent an action. "
-            "If the request is unrelated or unclear, do not call a function. "
-            f"Current robot: {'TonyPi' if connected else 'none'}. "
+            f"Skill instructions:\n{skill.instructions}\n"
+            f"Skill context: {skill.context}. "
             f"Spoken request: {command}"
         )
-        payload = {"model": self.model, "store": False, "input": prompt, "tools": TOOLS}
+        payload = {
+            "model": self.model, "store": False, "input": prompt,
+            "tools": skill.tool_schemas,
+        }
         request = Request(
             GEMINI_URL,
             data=json.dumps(payload).encode(),
@@ -158,97 +90,29 @@ class GeminiRouter:
             return None
         call = calls[0]
         name, arguments = call.get("name"), call.get("arguments", {})
-        if name not in {tool["name"] for tool in TOOLS} or not isinstance(
+        if name not in {tool["name"] for tool in skill.tool_schemas} or not isinstance(
             arguments, dict
         ):
             return None
         return name, arguments
 
 
-class TonyPiTools:
-    """The only path from model output to the robot's action HTTP service."""
-
-    def __init__(self, host: str, *, dry_run: bool = False, pulse_seconds: float = 0.8):
-        self.host = host
-        self.dry_run = dry_run
-        self.pulse_seconds = pulse_seconds
-        self.connected = False
-
-    def connect_tonypi(self) -> str:
-        if self.connected:
-            return "TonyPi is already connected."
-        if not self.dry_run:
-            try:
-                with socket.create_connection((self.host, 8082), timeout=2):
-                    pass
-            except OSError:
-                return "I could not reach TonyPi. Check its power and control service."
-        self.connected = True
-        return "Connected to TonyPi."
-
-    def disconnect_tonypi(self) -> str:
-        if not self.connected:
-            return "No robot is connected. Please connect to TonyPi first."
-        try:
-            self._send_action("stand")
-        except (OSError, HTTPError, URLError):
-            pass
-        self.connected = False
-        return "Disconnected from TonyPi."
-
-    def robot_status(self) -> str:
-        return (
-            "TonyPi is connected."
-            if self.connected
-            else "No robot is connected. Please connect to TonyPi first."
-        )
-
-    def _send_action(self, action: str) -> None:
-        if action not in ACTION_NAMES:
-            raise ValueError("Action is not allowlisted")
-        if self.dry_run:
-            print(f"DRY RUN TonyPi action: {ACTION_NAMES[action]}", flush=True)
-            return
-        url = f"http://{self.host}:8082/action/{ACTION_NAMES[action]}"
-        with urlopen(url, timeout=3) as response:
-            if response.status >= 400:
-                raise OSError(f"TonyPi returned HTTP {response.status}")
-
-    def robot_action(self, action: str) -> str:
-        if not self.connected:
-            return "No robot is connected. Please connect to TonyPi first."
-        if not isinstance(action, str) or action not in ACTION_NAMES:
-            return "That TonyPi action is not available."
-        try:
-            if action in MOVING:
-                try:
-                    self._send_action(action)
-                    time.sleep(self.pulse_seconds)
-                finally:
-                    self._send_action("stand")
-            else:
-                self._send_action(action)
-        except (OSError, HTTPError, URLError):
-            self.connected = False
-            return "TonyPi did not respond. Please reconnect to the robot."
-        phrases = {
-            "forward": "Moved TonyPi forward and stopped.",
-            "backward": "Moved TonyPi backward and stopped.",
-            "turn_left": "Turned TonyPi left and stopped.",
-            "turn_right": "Turned TonyPi right and stopped.",
-            "stand": "TonyPi is standing still.",
-            "wave": "TonyPi is waving.",
-        }
-        return phrases[action]
-
-
 class VoiceAgent:
     def __init__(
-        self, router: GeminiRouter, robot: TonyPiTools, *, feedback: bool = True
+        self, router: GeminiRouter, skills, *, feedback: bool = True,
+        vision=None, frame_capture=capture_frame,
     ):
         self.router = router
-        self.robot = robot
+        self.skills = list(skills) if isinstance(skills, (list, tuple)) else [skills]
+        self.skill = self.skills[0] if len(self.skills) == 1 else None
+        self.vision = vision
+        self.frame_capture = frame_capture
         self.feedback = feedback
+        phrases = [phrase for skill in self.skills for phrase in skill.phrases]
+        phrases += ["start this robot", "start the robot", "start robot",
+                    "connect this robot", "what robot is this"]
+        self.speech_grammar = json.dumps(["hey glasses", *phrases,
+            *(f"hey glasses {phrase}" for phrase in phrases), "[unk]"])
         self.session_id: str | None = None
         self.wake_until = 0.0
         self.last_command = ""
@@ -261,7 +125,9 @@ class VoiceAgent:
             sessions = []
         current = sessions[0] if len(sessions) == 1 else None
         if current != self.session_id:
-            self.robot.connected = False
+            for skill in self.skills:
+                skill.reset()
+            self.skill = self.skills[0] if len(self.skills) == 1 else None
             self.session_id = current
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
@@ -307,33 +173,35 @@ class VoiceAgent:
             return None
         self.last_command, self.last_at = command, now
         print(f"COMMAND: {command}", flush=True)
-        if not self.robot.connected and not re.search(
-            r"\b(connect|status|connected)\b", command
-        ):
-            message = "No robot is connected. Please connect to TonyPi first."
-            self._speak(message)
-            return message
         try:
+            if command in ("start this robot", "start the robot", "start robot",
+                           "connect this robot", "what robot is this"):
+                if self.vision is None:
+                    message = "Camera identification is unavailable."
+                else:
+                    frame = self.frame_capture(self.session_id or "")
+                    selected = self.vision.identify(frame, self.skills)
+                    if selected is None:
+                        message = "I could not identify one registered robot. Please point at it and try again."
+                    else:
+                        self.skill = selected
+                        if command == "what robot is this":
+                            message = f"That is {selected.identifier}."
+                        else:
+                            message = selected.start()
+                self._speak(message)
+                return message
+            if self.skill is None:
+                message = "Please show me the robot and say start this robot."
+                self._speak(message)
+                return message
             # An exact stop command remains available even if Gemini is unavailable.
-            choice = (
-                ("robot_action", {"action": "stand"})
-                if command in ("stop", "stop robot", "stand")
-                else (self.router.choose(command, self.robot.connected))
-            )
+            choice = self.skill.local_choice(command) or self.router.choose(command, self.skill)
             if choice is None:
                 message = "I did not understand that command."
             else:
                 name, arguments = choice
-                if name == "connect_tonypi" and not arguments:
-                    message = self.robot.connect_tonypi()
-                elif name == "disconnect_tonypi" and not arguments:
-                    message = self.robot.disconnect_tonypi()
-                elif name == "robot_status" and not arguments:
-                    message = self.robot.robot_status()
-                elif name == "robot_action" and set(arguments) == {"action"}:
-                    message = self.robot.robot_action(arguments["action"])
-                else:
-                    message = "That command is not available."
+                message = self.skill.execute(name, arguments)
         except (RuntimeError, ValueError) as error:
             print(f"Agent command error: {error}", flush=True)
             message = "I could not process that command."
@@ -346,7 +214,7 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path) -> None:
         from vosk import KaldiRecognizer, Model
     except ImportError as error:
         raise RuntimeError(
-            "Install tonypie/requirements.txt in a Python virtual environment"
+            "Install voice_agent/requirements.txt in a Python virtual environment"
         ) from error
     if not model_path.is_dir():
         raise RuntimeError(f"Speech model missing: {model_path}")
@@ -387,7 +255,7 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path) -> None:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
-        recognizer = KaldiRecognizer(model, 16000, SPEECH_GRAMMAR)
+        recognizer = KaldiRecognizer(model, 16000, agent.speech_grammar)
         try:
             assert process.stdout is not None
             while process.poll() is None:
@@ -416,45 +284,3 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path) -> None:
                 except queue.Full:
                     print("Command queue full; dropping final utterance", flush=True)
         time.sleep(2)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--robot-host", default="192.168.1.9")
-    parser.add_argument(
-        "--model", default=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="print robot actions without contacting TonyPi",
-    )
-    parser.add_argument(
-        "--no-feedback", action="store_true", help="do not speak to glasses"
-    )
-    parser.add_argument(
-        "--text",
-        action="append",
-        help="test final transcription without RTSP or Vosk; repeatable",
-    )
-    args = parser.parse_args()
-    load_local_env()
-    try:
-        router = GeminiRouter(os.environ.get("GEMINI_API_KEY", ""), args.model)
-        robot = TonyPiTools(args.robot_host, dry_run=args.dry_run)
-        agent = VoiceAgent(router, robot, feedback=not args.no_feedback)
-        if args.text:
-            for text in args.text:
-                agent.handle_transcript(text)
-        else:
-            listen_rtsp(agent, MODEL_PATH)
-    except (ValueError, RuntimeError) as error:
-        print(error, file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("Agent stopped", flush=True)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

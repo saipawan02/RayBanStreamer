@@ -80,6 +80,12 @@ async def control_sessions():
     return {"sessions": list(control_connections)}
 
 
+@app.get("/control/media-sessions")
+async def control_media_sessions():
+    return {"sessions": [session_id for session_id, process in ffmpeg_processes.items()
+                         if process.poll() is None]}
+
+
 @app.post("/control/{session_id}/speak")
 async def speak_to_session(session_id: str, request: SpeakRequest):
     if not valid_session_id(session_id):

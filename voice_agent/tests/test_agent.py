@@ -5,11 +5,12 @@ import json
 import unittest
 from unittest.mock import patch
 
-import voice_agent as module
+import agent as module
+from skills.tonypi.skill import TonyPiSkill
 
 
 class FakeRouter:
-    def choose(self, command, connected):
+    def choose(self, command, skill):
         if "disconnect tonypi" in command:
             return "disconnect_tonypi", {}
         if "connect tonypi" in command:
@@ -21,14 +22,25 @@ class FakeRouter:
         return None
 
 
+class FakeVision:
+    def __init__(self, match):
+        self.match = match
+
+    def identify(self, frame, skills):
+        assert frame == b"jpeg frame"
+        return self.match
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.sessions = patch.object(
             module, "get_json", return_value={"sessions": ["session-one"]}
         )
         self.sessions.start()
-        self.robot = module.TonyPiTools("192.168.1.9", dry_run=True, pulse_seconds=0)
-        self.agent = module.VoiceAgent(FakeRouter(), self.robot, feedback=False)
+        self.skill = TonyPiSkill("192.168.1.9", dry_run=True)
+        self.robot = self.skill.tools
+        self.robot.pulse_seconds = 0
+        self.agent = module.VoiceAgent(FakeRouter(), self.skill, feedback=False)
 
     def tearDown(self):
         self.sessions.stop()
@@ -79,6 +91,24 @@ class AgentTests(unittest.TestCase):
             self.agent.handle_transcript("connect TonyPi"), "Connected to TonyPi."
         )
 
+    def test_camera_command_selects_and_connects_visible_robot(self):
+        self.agent.vision = FakeVision(self.skill)
+        self.agent.frame_capture = lambda session: b"jpeg frame"
+        self.assertEqual(
+            self.agent.handle_transcript("Hey Glasses, start this robot"),
+            "Connected to TonyPi.",
+        )
+        self.assertTrue(self.robot.connected)
+
+    def test_camera_command_does_not_connect_unknown_robot(self):
+        self.agent.vision = FakeVision(None)
+        self.agent.frame_capture = lambda session: b"jpeg frame"
+        self.assertIn(
+            "could not identify",
+            self.agent.handle_transcript("Hey Glasses, start this robot"),
+        )
+        self.assertFalse(self.robot.connected)
+
 
 class GeminiTests(unittest.TestCase):
     def test_function_call_is_parsed_from_interactions_response(self):
@@ -99,7 +129,7 @@ class GeminiTests(unittest.TestCase):
         with patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.return_value = response
             chosen = module.GeminiRouter("test-key", "gemini-3.5-flash-lite").choose(
-                "connect tonypi", False
+                "connect tonypi", TonyPiSkill("192.168.1.9", dry_run=True)
             )
             request = open_url.call_args.args[0]
             payload = json.loads(request.data)
