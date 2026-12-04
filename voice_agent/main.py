@@ -1,12 +1,10 @@
-#!/usr/bin/env python3
 """Launch the glasses agent with the TonyPi skill."""
 import argparse
 import os
 import sys
-
 from pathlib import Path
 
-from agent import GeminiRouter, VoiceAgent, listen_rtsp, load_local_env, MODEL_PATH
+from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
 from skills.tonypi.skill import TonyPiSkill
 from vision import VisionMatcher
 
@@ -33,6 +31,7 @@ def main() -> int:
     parser.add_argument("--image", type=Path, help="JPEG frame for testing visual commands")
     args = parser.parse_args()
     load_local_env()
+    skill = None
     try:
         router = GeminiRouter(os.environ.get("GEMINI_API_KEY", ""), args.model)
         skill = TonyPiSkill(args.robot_host, dry_run=args.dry_run)
@@ -52,6 +51,9 @@ def main() -> int:
         return 1
     except KeyboardInterrupt:
         print("Agent stopped", flush=True)
+    finally:
+        if skill is not None:
+            skill.reset()
     return 0
 
 

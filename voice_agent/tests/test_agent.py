@@ -2,6 +2,8 @@
 
 import io
 import json
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +93,43 @@ class AgentTests(unittest.TestCase):
             self.agent.handle_transcript("connect TonyPi"), "Connected to TonyPi."
         )
 
+    def test_connect_and_disconnect_use_local_tools(self):
+        with patch.object(self.agent.router, "choose", side_effect=AssertionError("Gemini called")):
+            self.assertEqual(
+                self.agent.handle_transcript("Hey Glasses, connect to TonyPi"),
+                "Connected to TonyPi.",
+            )
+            self.assertEqual(
+                self.agent.handle_transcript("Hey Glasses, disconnect TonyPi"),
+                "Disconnected from TonyPi.",
+            )
+
+    def test_feedback_wait_does_not_block_next_command(self):
+        agent = module.VoiceAgent(FakeRouter(), self.skill, feedback=True)
+        release = threading.Event()
+        with patch.object(agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
+            start = time.monotonic()
+            self.assertEqual(
+                agent.handle_transcript("Hey Glasses, connect TonyPi"),
+                "Connected to TonyPi.",
+            )
+            self.assertEqual(
+                agent.handle_transcript("Hey Glasses, robot status"),
+                "TonyPi is connected.",
+            )
+            self.assertLess(time.monotonic() - start, 0.5)
+            release.set()
+            agent.feedback_queue.join()
+
+    def test_wake_word_split_after_hey(self):
+        self.agent.vision = FakeVision(self.skill)
+        self.agent.frame_capture = lambda session: b"jpeg frame"
+        self.assertIsNone(self.agent.handle_transcript("hey"))
+        self.assertEqual(
+            self.agent.handle_transcript("glasses which robot is this"),
+            "That is tonypi.",
+        )
+
     def test_camera_command_selects_and_connects_visible_robot(self):
         self.agent.vision = FakeVision(self.skill)
         self.agent.frame_capture = lambda session: b"jpeg frame"
@@ -106,6 +145,15 @@ class AgentTests(unittest.TestCase):
         self.assertIn(
             "could not identify",
             self.agent.handle_transcript("Hey Glasses, start this robot"),
+        )
+        self.assertFalse(self.robot.connected)
+
+    def test_spoken_identify_variant_uses_camera_without_connecting(self):
+        self.agent.vision = FakeVision(self.skill)
+        self.agent.frame_capture = lambda session: b"jpeg frame"
+        self.assertEqual(
+            self.agent.handle_transcript("Hey Glasses, what is this robot"),
+            "That is tonypi.",
         )
         self.assertFalse(self.robot.connected)
 

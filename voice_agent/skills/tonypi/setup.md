@@ -1,22 +1,11 @@
-sai-pawan@sai-pawan:~$ ssh pi@192.168.1.9
-The authenticity of host '192.168.1.9 (192.168.1.9)' can't be established.
-ED25519 key fingerprint is SHA256:vVDuRogpDFTo5WlsxLCf3i1sLFiKmdeZnSOxGDdXP9k.
-This key is not known by any other names.
-Are you sure you want to continue connecting (yes/no/[fingerprint])? yes
-Warning: Permanently added '192.168.1.9' (ED25519) to the list of known hosts.
-pi@192.168.1.9's password:
-Linux raspberrypi 6.6.74+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.6.74-1+rpt1 (2025-01-27) aarch64
+# TonyPi connection
 
-The programs included with the Debian GNU/Linux system are free software;
-the exact distribution terms for each program are described in the
-individual files in /usr/share/doc/*/copyright.
+The spoken **connect TonyPi** request calls `connect_tonypi` in `tools.py`. It opens an SSH connection as `pi` to the configured robot host, then runs this command if the control service is not already listening on port 8082:
 
-Debian GNU/Linux comes with ABSOLUTELY NO WARRANTY, to the extent
-permitted by applicable law.
-Last login: Fri Sep 25 11:35:19 2026
-|MACHINE|MIC_TYPE|: |TonyPiPro|WonderEchoPro|
-ASR_LANGUAGE: English
-VERSION: |V2.0|2025-12-18|
-❯ cd wtlite
-❯ ./strt.sh
-❯
+```sh
+cd ~/wtlite && ./strt.sh
+```
+
+The tool reports success only after port 8082 responds. It keeps the SSH connection for the selected robot. **Disconnect TonyPi** sends `stand` and closes that SSH connection. The service started by `strt.sh` may remain running after disconnect.
+
+The robot's SSH host key must already be trusted in `~/.ssh/known_hosts`. Use an SSH key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. Never commit credentials.

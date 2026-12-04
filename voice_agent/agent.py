@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Glasses voice agent with registered skills and spoken feedback."""
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
 from vision import capture_frame
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +24,16 @@ RELAY_URL = "http://localhost:8001"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 MODEL_PATH = ROOT / "android/app/src/main/assets/model-en-us"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
+WAKE_START = re.compile(r"^(?:hey|he)[\s,!.?]*$", re.IGNORECASE)
+GLASSES_PREFIX = re.compile(r"^glasses\b[\s,!.?]*", re.IGNORECASE)
 PUNCTUATION = re.compile(r"[^a-z0-9 ]+")
+START_VISUAL_COMMANDS = (
+    "start this robot", "start the robot", "start robot", "connect this robot",
+)
+IDENTIFY_COMMANDS = (
+    "what robot is this", "what is this robot", "which robot is this",
+)
+VISUAL_COMMANDS = START_VISUAL_COMMANDS + IDENTIFY_COMMANDS
 
 
 def get_json(url: str, timeout: float = 3) -> dict[str, Any]:
@@ -38,8 +47,9 @@ def load_local_env() -> None:
     if not path.is_file():
         return
     for line in path.read_text().splitlines():
-        if line.startswith("GEMINI_API_KEY=") and not os.environ.get("GEMINI_API_KEY"):
-            os.environ["GEMINI_API_KEY"] = line.partition("=")[2].strip().strip("\"'")
+        name, separator, value = line.partition("=")
+        if separator and name in {"GEMINI_API_KEY", "TONYPI_SSH_PASSWORD"} and not os.environ.get(name):
+            os.environ[name] = value.strip().strip("\"'")
 
 
 def normalize(text: str) -> str:
@@ -108,13 +118,16 @@ class VoiceAgent:
         self.vision = vision
         self.frame_capture = frame_capture
         self.feedback = feedback
+        self.feedback_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=8)
+        if feedback:
+            threading.Thread(target=self._deliver_feedback, daemon=True).start()
         phrases = [phrase for skill in self.skills for phrase in skill.phrases]
-        phrases += ["start this robot", "start the robot", "start robot",
-                    "connect this robot", "what robot is this"]
+        phrases += VISUAL_COMMANDS
         self.speech_grammar = json.dumps(["hey glasses", *phrases,
             *(f"hey glasses {phrase}" for phrase in phrases), "[unk]"])
         self.session_id: str | None = None
         self.wake_until = 0.0
+        self.wake_prefix_until = 0.0
         self.last_command = ""
         self.last_at = 0.0
 
@@ -136,8 +149,22 @@ class VoiceAgent:
         print(f"AGENT: {message}", flush=True)
         if not self.feedback or not self.session_id:
             return
+        try:
+            self.feedback_queue.put_nowait((self.session_id, message))
+        except queue.Full:
+            print("Glasses feedback queue full; dropping reply", flush=True)
+
+    def _deliver_feedback(self) -> None:
+        while True:
+            session_id, message = self.feedback_queue.get()
+            try:
+                self._send_feedback(session_id, message)
+            finally:
+                self.feedback_queue.task_done()
+
+    def _send_feedback(self, session_id: str, message: str) -> None:
         request = Request(
-            f"{RELAY_URL}/control/{self.session_id}/speak",
+            f"{RELAY_URL}/control/{session_id}/speak",
             data=json.dumps({"text": message}).encode(),
             method="POST",
             headers={"Content-Type": "application/json"},
@@ -161,11 +188,22 @@ class VoiceAgent:
             self.wake_until = time.monotonic() + 3
             if not command:
                 return None
+        elif WAKE_START.fullmatch(transcript.strip()):
+            self.wake_prefix_until = time.monotonic() + 3
+            return None
+        elif time.monotonic() < self.wake_prefix_until and (
+            glasses_match := GLASSES_PREFIX.match(transcript.strip())
+        ):
+            command = normalize(transcript[glasses_match.end() :])
+            self.wake_until = time.monotonic() + 3
+            if not command:
+                return None
         elif time.monotonic() < self.wake_until:
             command = spoken
         else:
             return None
         self.wake_until = 0.0
+        self.wake_prefix_until = 0.0
         if not command:
             return None
         now = time.monotonic()
@@ -174,8 +212,7 @@ class VoiceAgent:
         self.last_command, self.last_at = command, now
         print(f"COMMAND: {command}", flush=True)
         try:
-            if command in ("start this robot", "start the robot", "start robot",
-                           "connect this robot", "what robot is this"):
+            if command in VISUAL_COMMANDS:
                 if self.vision is None:
                     message = "Camera identification is unavailable."
                 else:
@@ -185,7 +222,7 @@ class VoiceAgent:
                         message = "I could not identify one registered robot. Please point at it and try again."
                     else:
                         self.skill = selected
-                        if command == "what robot is this":
+                        if command in IDENTIFY_COMMANDS:
                             message = f"That is {selected.identifier}."
                         else:
                             message = selected.start()
@@ -211,15 +248,17 @@ class VoiceAgent:
 
 def listen_rtsp(agent: VoiceAgent, model_path: Path) -> None:
     try:
-        from vosk import KaldiRecognizer, Model
+        from vosk import KaldiRecognizer, Model, SetLogLevel
     except ImportError as error:
         raise RuntimeError(
             "Install voice_agent/requirements.txt in a Python virtual environment"
         ) from error
     if not model_path.is_dir():
         raise RuntimeError(f"Speech model missing: {model_path}")
+    SetLogLevel(-1)
     model = Model(str(model_path))
     utterances: queue.Queue[str] = queue.Queue(maxsize=4)
+    last_wait_notice = 0.0
 
     def dispatch_commands() -> None:
         while True:
@@ -251,7 +290,10 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path) -> None:
             "s16le",
             "pipe:1",
         ]
-        print("Waiting for glasses audio stream...", flush=True)
+        now = time.monotonic()
+        if now - last_wait_notice >= 30:
+            print("Waiting for glasses audio stream...", flush=True)
+            last_wait_notice = now
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )

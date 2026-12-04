@@ -15,7 +15,9 @@ voice_agent/.venv/bin/pip install -r voice_agent/requirements.txt
 
 Set `GEMINI_API_KEY` in your shell, or put `GEMINI_API_KEY=your-key` in the ignored `voice_agent/.env` file. The default model is `gemini-3.5-flash-lite`; override with `--model` or `GEMINI_MODEL`. The agent sends recognized command text to Gemini. Its key stays on the laptop.
 
-Start TonyPi's control service using the steps in `skills/tonypi/setup.md` (`ssh pi@192.168.1.9`, then `cd wtlite && ./strt.sh`). Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream.
+For TonyPi SSH, use an authorized key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. The robot's host key must already be in this laptop's `~/.ssh/known_hosts`; see `skills/tonypi/setup.md`. On **connect TonyPi**, the tool opens SSH, runs `cd ~/wtlite && ./strt.sh` if port 8082 is down, and checks the control service before reporting success. On **disconnect TonyPi**, it sends `stand` and closes its SSH connection. The service started by `strt.sh` may remain running after SSH closes.
+
+Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream.
 
 ```bash
 voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.9

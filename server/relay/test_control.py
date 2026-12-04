@@ -8,7 +8,10 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app_task8 import ControlConnection, SpeakRequest, control_connections, control_sessions, speak_to_session
+from app_task8 import (
+    ControlConnection, SpeakRequest, control_connections, control_sessions,
+    reset_media_session, session_state, speak_to_session,
+)
 
 
 class FakeSocket:
@@ -61,6 +64,19 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await request
         self.assertEqual(error.exception.status_code, 502)
+
+    async def test_camera_reconnect_resets_frame_counters(self):
+        session_state[self.session_id] = {
+            "events": [(0, "old connection")], "start_time": 0,
+            "video_frames": 500, "audio_frames": 1000,
+            "silence_samples_sent": 1024, "real_audio_started": True,
+        }
+        reset_media_session(self.session_id)
+        self.assertEqual(session_state[self.session_id]["video_frames"], 0)
+        self.assertEqual(session_state[self.session_id]["audio_frames"], 0)
+        self.assertFalse(session_state[self.session_id]["real_audio_started"])
+        self.assertEqual(session_state[self.session_id]["events"][0][1], "websocket_accepted")
+        session_state.pop(self.session_id, None)
 
 
 if __name__ == "__main__":

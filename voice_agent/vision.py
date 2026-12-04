@@ -6,7 +6,7 @@ import subprocess
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 RELAY_URL = "http://localhost:8001"
 RTSP_URL = "rtsp://localhost:8554/glasses"
 
@@ -22,6 +22,7 @@ def capture_frame(session_id: str) -> bytes:
         raise RuntimeError("The active camera stream does not match these glasses")
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-skip_frame", "nokey",
         "-i", RTSP_URL, "-map", "0:v:0", "-frames:v", "1",
         "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
@@ -50,15 +51,16 @@ class VisionMatcher:
             f"\n{descriptions}"
         )
         payload = {
-            "model": self.model, "store": False,
-            "input": [
-                {"type": "text", "text": prompt},
-                {"type": "image", "data": base64.b64encode(frame).decode("ascii"),
-                 "mime_type": "image/jpeg"},
-            ],
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(frame).decode("ascii"),
+                }},
+            ]}],
         }
         request = Request(
-            GEMINI_URL, data=json.dumps(payload).encode(), method="POST",
+            GEMINI_URL.format(model=self.model), data=json.dumps(payload).encode(), method="POST",
             headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
         )
         try:
@@ -69,10 +71,8 @@ class VisionMatcher:
         except (URLError, TimeoutError) as error:
             raise RuntimeError("Gemini vision is unreachable") from error
         answer = "".join(
-            item.get("text", "")
-            for step in result.get("steps", [])
-            if step.get("type") == "model_output"
-            for item in step.get("content", [])
-            if item.get("type") == "text"
+            part.get("text", "")
+            for candidate in result.get("candidates", [])[:1]
+            for part in candidate.get("content", {}).get("parts", [])
         )
         return next((skill for skill in skills if answer.strip() == skill.identifier), None)

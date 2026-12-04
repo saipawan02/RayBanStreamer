@@ -195,8 +195,11 @@ else
 fi
 echo ""
 
-# Get local IP address
-LOCAL_IP=$(hostname -I | awk '{print $1}')
+# Prefer Wi-Fi when the phone and glasses are on the same wireless network.
+LOCAL_IP=$(ip -4 -o addr show scope global | awk '$2 ~ /^wl/ {sub(/\/.*/, "", $4); print $4; exit}')
+if [ -z "$LOCAL_IP" ]; then
+    LOCAL_IP=$(hostname -I | awk '{print $1}')
+fi
 
 # Summary
 echo "=================================================="

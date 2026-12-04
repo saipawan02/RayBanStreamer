@@ -4,7 +4,8 @@ from pathlib import Path
 from .tools import ACTION_NAMES, TonyPiTools
 
 PHRASES = (
-    "connect tony pie", "disconnect tony pie", "move forward", "go forward",
+    "connect tony pie", "connect to tony pie", "disconnect tony pie",
+    "move forward", "go forward",
     "move backward", "go backward", "turn left", "turn right", "stand",
     "stop", "stop robot", "wave", "what robot is connected", "robot status",
 )
@@ -56,9 +57,15 @@ class TonyPiSkill:
         return "TonyPi connected" if self.connected else "No robot connected"
 
     def reset(self) -> None:
-        self.tools.connected = False
+        self.tools.reset()
 
     def local_choice(self, command: str):
+        if command in ("connect tony pie", "connect tonypi", "connect to tony pie", "connect to tonypi"):
+            return "connect_tonypi", {}
+        if command in ("disconnect tony pie", "disconnect tonypi"):
+            return "disconnect_tonypi", {}
+        if command in ("robot status", "what robot is connected"):
+            return "robot_status", {}
         if command in ("stop", "stop robot", "stand"):
             return "robot_action", {"action": "stand"}
         return None

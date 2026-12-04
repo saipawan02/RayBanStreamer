@@ -171,6 +171,12 @@ def add_event(session_id: str, event: str):
     log.info(f"[{session_id[:8]}] +{elapsed_ms:8.1f}ms: {event}")
 
 
+def reset_media_session(session_id: str):
+    """Start fresh frame counters when a camera reconnects with the same session ID."""
+    session_state.pop(session_id, None)
+    add_event(session_id, "websocket_accepted")
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "active_sessions": len(ffmpeg_processes)}
@@ -199,7 +205,7 @@ async def media_websocket(
         return
 
     await websocket.accept()
-    add_event(session_id, "websocket_accepted")
+    reset_media_session(session_id)
     session_state[session_id]['audio_sample_rate'] = sample_rate
 
     log.info("=" * 70)
@@ -269,6 +275,13 @@ async def media_websocket(
                 continue
 
             frames_received += 1
+
+            publisher = ffmpeg_processes.get(session_id)
+            if publisher is not None and publisher.poll() is not None:
+                add_event(session_id, f"ffmpeg_exited (code {publisher.returncode})")
+                log.error("FFmpeg exited while media was still arriving for %s", session_id)
+                await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="Media publisher stopped")
+                return
 
             if stream_type == 1:  # Video HEVC
                 state = session_state[session_id]

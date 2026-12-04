@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeoutOrNull
 import com.glassesstream.uplink.MediaUplink.ConnectionState
 import androidx.core.content.ContextCompat
@@ -81,6 +82,7 @@ class CameraManager(
     private var videoPipeline: VideoPipeline? = null
     private var telemetryUplink: TelemetryUplink? = null
     private var mediaUplink: MediaUplink? = null
+    private var mediaStateJob: kotlinx.coroutines.Job? = null
     private var controlUplink: ControlUplink? = null
 
     // Collector jobs for proper cancellation
@@ -95,6 +97,7 @@ class CameraManager(
 
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming: StateFlow<Boolean> = _isStreaming.asStateFlow()
+    val isCameraStreaming: Boolean get() = stream != null && _isStreaming.value
 
     private val _frameCount = MutableStateFlow(0)
     val frameCount: StateFlow<Int> = _frameCount.asStateFlow()
@@ -149,6 +152,8 @@ class CameraManager(
 
         // Stop existing uplinks
         telemetryUplink?.stop()
+        mediaStateJob?.cancel()
+        mediaStateJob = null
         mediaUplink?.stop()
         telemetryUplink = null
         mediaUplink = null
@@ -181,7 +186,7 @@ class CameraManager(
             return
         }
 
-        mediaUplink = MediaUplink(
+        val uplink = MediaUplink(
             serverHost = settings.serverHost,
             token = settings.wsToken,
             sessionId = sessionId,
@@ -189,7 +194,14 @@ class CameraManager(
             mode = mode,
             audioSampleRate = sampleRate,
         )
-        mediaUplink?.start()
+        mediaUplink = uplink
+        mediaStateJob?.cancel()
+        mediaStateJob = coroutineScope.launch {
+            uplink.state.collect {
+                if (_isStreaming.value && mediaUplink === uplink) updateUploadStatus()
+            }
+        }
+        uplink.start()
         Log.i(TAG, "Media uplink initialized for session $sessionId")
     }
 
@@ -424,6 +436,12 @@ class CameraManager(
      * Update status based on what's being uploaded to server
      */
     private fun updateUploadStatus() {
+        val mediaDisconnected = (uploadVideo || uploadAudio) &&
+            mediaUplink?.state?.value != ConnectionState.Connected
+        if (mediaDisconnected) {
+            _status.value = "Camera active; backend media disconnected. Stop and start streaming."
+            return
+        }
         val uploading = mutableListOf<String>()
         if (uploadVideo) uploading.add("Video")
         if (uploadAudio) uploading.add("Audio")
@@ -1055,6 +1073,8 @@ class CameraManager(
         // Stop uplinks
         telemetryUplink?.stop()
         telemetryUplink = null
+        mediaStateJob?.cancel()
+        mediaStateJob = null
         mediaUplink?.stop()
         mediaUplink = null
 
@@ -1125,6 +1145,8 @@ class CameraManager(
         // Stop uplinks
         telemetryUplink?.stop()
         telemetryUplink = null
+        mediaStateJob?.cancel()
+        mediaStateJob = null
         mediaUplink?.stop()
         mediaUplink = null
 
