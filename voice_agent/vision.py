@@ -1,14 +1,100 @@
 """Capture a camera frame and identify a registered robot skill."""
 
-import base64
 import json
+import os
 import subprocess
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import threading
+import time
+from urllib.request import urlopen
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 RELAY_URL = "http://localhost:8001"
 RTSP_URL = "rtsp://localhost:8554/glasses"
+
+
+class FrameCache:
+    """Keep only the newest JPEG from the active RTSP camera session."""
+
+    def __init__(self, max_age: float = 1.5):
+        self.max_age = max_age
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.session_id: str | None = None
+        self.frame = b""
+        self.received_at = 0.0
+        self.process: subprocess.Popen | None = None
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    @staticmethod
+    def _media_session() -> str | None:
+        try:
+            with urlopen(f"{RELAY_URL}/control/media-sessions", timeout=2) as response:
+                sessions = json.load(response).get("sessions", [])
+            return sessions[0] if len(sessions) == 1 else None
+        except (OSError, ValueError):
+            return None
+
+    def _run(self) -> None:
+        while not self.stopped.is_set():
+            session_id = self._media_session()
+            if not session_id:
+                self.stopped.wait(0.5)
+                continue
+            command = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+                "-i", RTSP_URL, "-map", "0:v:0", "-vf", "fps=2", "-q:v", "5",
+                "-f", "mjpeg", "pipe:1",
+            ]
+            try:
+                self.process = subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                )
+                assert self.process.stdout is not None
+                buffer = b""
+                checked_at = time.monotonic()
+                while not self.stopped.is_set() and self.process.poll() is None:
+                    chunk = os.read(self.process.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    while (start := buffer.find(b"\xff\xd8")) >= 0 and (
+                        end := buffer.find(b"\xff\xd9", start + 2)
+                    ) >= 0:
+                        jpeg = buffer[start:end + 2]
+                        buffer = buffer[end + 2:]
+                        with self.lock:
+                            self.session_id = session_id
+                            self.frame = jpeg
+                            self.received_at = time.monotonic()
+                    if len(buffer) > 1_000_000:
+                        buffer = buffer[-2:]
+                    if time.monotonic() - checked_at >= 2:
+                        checked_at = time.monotonic()
+                        if self._media_session() != session_id:
+                            break
+            except OSError:
+                pass
+            finally:
+                if self.process is not None:
+                    if self.process.poll() is None:
+                        self.process.terminate()
+                    self.process.wait()
+                    self.process = None
+            self.stopped.wait(0.5)
+
+    def get(self, session_id: str) -> bytes:
+        if self._media_session() != session_id:
+            raise RuntimeError("The camera stream does not match these glasses")
+        with self.lock:
+            if self.session_id != session_id or time.monotonic() - self.received_at > self.max_age:
+                raise RuntimeError("A recent camera frame is unavailable")
+            return self.frame
+
+    def close(self) -> None:
+        self.stopped.set()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+        self.worker.join(timeout=3)
 
 
 def capture_frame(session_id: str) -> bytes:
@@ -33,46 +119,3 @@ def capture_frame(session_id: str) -> bytes:
     if result.returncode or not result.stdout.startswith(b"\xff\xd8"):
         raise RuntimeError("Camera video is unavailable")
     return result.stdout
-
-
-class VisionMatcher:
-    def __init__(self, api_key: str, model: str):
-        self.api_key = api_key
-        self.model = model
-
-    def identify(self, frame: bytes, skills: list) -> object | None:
-        descriptions = "\n".join(
-            f"{skill.identifier}: {skill.visual_description}" for skill in skills
-        )
-        prompt = (
-            "Identify the single robot the camera is pointed at from this list. "
-            "Reply with exactly one identifier from the list, or NONE when the image "
-            "is unclear, several robots are visible, or no listed robot is visible. "
-            f"\n{descriptions}"
-        )
-        payload = {
-            "contents": [{"parts": [
-                {"text": prompt},
-                {"inline_data": {
-                    "mime_type": "image/jpeg",
-                    "data": base64.b64encode(frame).decode("ascii"),
-                }},
-            ]}],
-        }
-        request = Request(
-            GEMINI_URL.format(model=self.model), data=json.dumps(payload).encode(), method="POST",
-            headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
-        )
-        try:
-            with urlopen(request, timeout=20) as response:
-                result = json.load(response)
-        except HTTPError as error:
-            raise RuntimeError(f"Gemini vision returned HTTP {error.code}") from error
-        except (URLError, TimeoutError) as error:
-            raise RuntimeError("Gemini vision is unreachable") from error
-        answer = "".join(
-            part.get("text", "")
-            for candidate in result.get("candidates", [])[:1]
-            for part in candidate.get("content", {}).get("parts", [])
-        )
-        return next((skill for skill in skills if answer.strip() == skill.identifier), None)

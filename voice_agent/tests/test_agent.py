@@ -1,4 +1,4 @@
-"""Unit tests for wake gating, robot context, Gemini tool routing, and safe actions."""
+"""Wake gating, one Gemini decision, and retained TonyPi connection."""
 
 import io
 import json
@@ -12,179 +12,117 @@ from skills.tonypi.skill import TonyPiSkill
 
 
 class FakeRouter:
-    def choose(self, command, skill):
-        if "disconnect tonypi" in command:
-            return "disconnect_tonypi", {}
-        if "connect tonypi" in command:
-            return "connect_tonypi", {}
-        if "forward" in command:
-            return "robot_action", {"action": "forward"}
-        if "status" in command:
-            return "robot_status", {}
-        return None
+    def __init__(self):
+        self.target = "tonypi"
+        self.calls = []
 
-
-class FakeVision:
-    def __init__(self, match):
-        self.match = match
-
-    def identify(self, frame, skills):
-        assert frame == b"jpeg frame"
-        return self.match
+    def route(self, command, skills, *, connected, frame):
+        self.calls.append((command, connected, frame))
+        if "wave" in command:
+            return {"target": self.target, "intent": "action", "action": "wave", "answer": ""}
+        return {
+            "target": self.target, "intent": "question", "action": "none",
+            "answer": "That is TonyPi.",
+        }
 
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
-        self.sessions = patch.object(
-            module, "get_json", return_value={"sessions": ["session-one"]}
-        )
+        self.sessions = patch.object(module, "get_json", return_value={"sessions": ["session-one"]})
         self.sessions.start()
         self.skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        self.robot = self.skill.tools
-        self.robot.pulse_seconds = 0
-        self.agent = module.VoiceAgent(FakeRouter(), self.skill, feedback=False)
+        self.router = FakeRouter()
+        self.captures = []
+        self.agent = module.VoiceAgent(
+            self.router, self.skill, feedback=False,
+            frame_capture=lambda session: self.captures.append(session) or b"jpeg frame",
+        )
 
     def tearDown(self):
+        self.skill.reset()
         self.sessions.stop()
 
-    def test_wake_word_and_missing_robot(self):
-        self.assertIsNone(self.agent.handle_transcript("move forward"))
-        self.assertFalse(self.robot.connected)
-        self.assertIn(
-            "Please connect", self.agent.handle_transcript("Hey, Glasses, move forward")
-        )
-        self.assertFalse(self.robot.connected)
+    def test_question_identifies_connects_and_retains_connection(self):
+        self.assertIsNone(self.agent.handle_transcript("what is this"))
+        self.assertIn("Connected to tonypi", self.agent.handle_transcript("Hey Glasses, what is this"))
+        self.assertTrue(self.skill.connected)
+        self.assertEqual(self.captures, ["session-one"])
+        with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
+        self.assertTrue(self.skill.connected)
+        self.assertEqual(self.captures, ["session-one"])
+        self.assertEqual(self.router.calls[-1], ("wave", "tonypi", None))
 
-    def test_connect_move_disconnect_and_session_reset(self):
-        self.assertEqual(
-            self.agent.handle_transcript("Hey Glasses, connect TonyPi"),
-            "Connected to TonyPi.",
-        )
-        self.assertTrue(self.robot.connected)
-        self.assertIn(
-            "Moved TonyPi forward",
-            self.agent.handle_transcript("Hey Glasses, move forward"),
-        )
+    def test_wave_connects_when_no_robot_is_connected(self):
+        with patch.object(self.skill.tools, "connect_tonypi", wraps=self.skill.tools.connect_tonypi) as connect, \
+             patch.object(self.skill.tools, "_send_action") as send:
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, stand"), "TonyPi is standing still.")
+        connect.assert_called_once_with()
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["wave", "stand"])
+        self.assertEqual(self.router.calls[0], ("wave", None, b"jpeg frame"))
+
+    def test_unclear_image_never_connects_or_moves(self):
+        self.router.target = "none"
+        with patch.object(self.skill.tools, "connect_tonypi") as connect, \
+             patch.object(self.skill.tools, "_send_action") as send:
+            self.assertIn("not sure which robot", self.agent.handle_transcript("Hey Glasses, wave"))
+            connect.assert_not_called()
+            send.assert_not_called()
+
+    def test_camera_required_only_until_connected(self):
+        self.agent.frame_capture = lambda session: (_ for _ in ()).throw(RuntimeError("no frame"))
+        self.assertIn("live camera", self.agent.handle_transcript("Hey Glasses, wave"))
+        self.assertFalse(self.skill.connected)
+        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
+        self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
+
+    def test_disconnect_forgets_robot_and_next_action_needs_camera(self):
+        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
         self.assertEqual(
             self.agent.handle_transcript("Hey Glasses, disconnect TonyPi"),
             "Disconnected from TonyPi.",
         )
-        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
-        with patch.object(
-            module, "get_json", return_value={"sessions": ["session-two"]}
-        ):
-            self.assertIn(
-                "No robot is connected",
-                self.agent.handle_transcript("Hey Glasses, status"),
-            )
+        self.agent.frame_capture = lambda session: (_ for _ in ()).throw(RuntimeError("no frame"))
+        self.assertIn("live camera", self.agent.handle_transcript("Hey Glasses, wave"))
 
-    def test_unallowlisted_action_never_reaches_http(self):
-        self.robot.connected = True
-        with patch.object(self.robot, "_send_action") as send:
-            self.assertEqual(
-                self.robot.robot_action("left_shot_fast"),
-                "That TonyPi action is not available.",
-            )
-            send.assert_not_called()
+    def test_invalid_action_is_rejected_before_connection(self):
+        self.router.route = lambda *args, **kwargs: {
+            "target": "tonypi", "intent": "action", "action": "fly", "answer": "",
+        }
+        with patch.object(self.skill.tools, "connect_tonypi") as connect:
+            self.assertIn("did not understand", self.agent.handle_transcript("Hey Glasses, fly"))
+            connect.assert_not_called()
 
-    def test_split_wake_phrase(self):
-        self.assertIsNone(self.agent.handle_transcript("Hey Glasses"))
-        self.assertEqual(
-            self.agent.handle_transcript("connect TonyPi"), "Connected to TonyPi."
-        )
-
-    def test_connect_and_disconnect_use_local_tools(self):
-        with patch.object(self.agent.router, "choose", side_effect=AssertionError("Gemini called")):
-            self.assertEqual(
-                self.agent.handle_transcript("Hey Glasses, connect to TonyPi"),
-                "Connected to TonyPi.",
-            )
-            self.assertEqual(
-                self.agent.handle_transcript("Hey Glasses, disconnect TonyPi"),
-                "Disconnected from TonyPi.",
-            )
-
-    def test_feedback_wait_does_not_block_next_command(self):
-        agent = module.VoiceAgent(FakeRouter(), self.skill, feedback=True)
+    def test_feedback_does_not_block_next_command(self):
+        live_agent = module.VoiceAgent(self.router, self.skill, feedback=True)
         release = threading.Event()
-        with patch.object(agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
+        with patch.object(live_agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
             start = time.monotonic()
-            self.assertEqual(
-                agent.handle_transcript("Hey Glasses, connect TonyPi"),
-                "Connected to TonyPi.",
-            )
-            self.assertEqual(
-                agent.handle_transcript("Hey Glasses, robot status"),
-                "TonyPi is connected.",
-            )
+            self.assertEqual(live_agent.handle_transcript("Hey Glasses, connect TonyPi"), "Connected to TonyPi.")
+            self.assertEqual(live_agent.handle_transcript("Hey Glasses, robot status"), "TonyPi is connected.")
             self.assertLess(time.monotonic() - start, 0.5)
             release.set()
-            agent.feedback_queue.join()
-
-    def test_wake_word_split_after_hey(self):
-        self.agent.vision = FakeVision(self.skill)
-        self.agent.frame_capture = lambda session: b"jpeg frame"
-        self.assertIsNone(self.agent.handle_transcript("hey"))
-        self.assertEqual(
-            self.agent.handle_transcript("glasses which robot is this"),
-            "That is tonypi.",
-        )
-
-    def test_camera_command_selects_and_connects_visible_robot(self):
-        self.agent.vision = FakeVision(self.skill)
-        self.agent.frame_capture = lambda session: b"jpeg frame"
-        self.assertEqual(
-            self.agent.handle_transcript("Hey Glasses, start this robot"),
-            "Connected to TonyPi.",
-        )
-        self.assertTrue(self.robot.connected)
-
-    def test_camera_command_does_not_connect_unknown_robot(self):
-        self.agent.vision = FakeVision(None)
-        self.agent.frame_capture = lambda session: b"jpeg frame"
-        self.assertIn(
-            "could not identify",
-            self.agent.handle_transcript("Hey Glasses, start this robot"),
-        )
-        self.assertFalse(self.robot.connected)
-
-    def test_spoken_identify_variant_uses_camera_without_connecting(self):
-        self.agent.vision = FakeVision(self.skill)
-        self.agent.frame_capture = lambda session: b"jpeg frame"
-        self.assertEqual(
-            self.agent.handle_transcript("Hey Glasses, what is this robot"),
-            "That is tonypi.",
-        )
-        self.assertFalse(self.robot.connected)
+            live_agent.feedback_queue.join()
 
 
 class GeminiTests(unittest.TestCase):
-    def test_function_call_is_parsed_from_interactions_response(self):
-        response = io.BytesIO(
-            json.dumps(
-                {
-                    "steps": [
-                        {
-                            "type": "function_call",
-                            "name": "connect_tonypi",
-                            "arguments": {},
-                        }
-                    ]
-                }
-            ).encode()
-        )
-        response.status = 200
+    def test_one_request_contains_command_image_and_route_tool(self):
+        response = io.BytesIO(json.dumps({"steps": [{
+            "type": "function_call", "name": "route_robot_request",
+            "arguments": {"target": "tonypi", "intent": "action", "action": "wave", "answer": ""},
+        }]}).encode())
         with patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.return_value = response
-            chosen = module.GeminiRouter("test-key", "gemini-3.5-flash-lite").choose(
-                "connect tonypi", TonyPiSkill("192.168.1.9", dry_run=True)
+            result = module.GeminiRouter("test-key", "test-model").route(
+                "wave", [TonyPiSkill("192.168.1.9", dry_run=True)],
+                connected=None, frame=b"jpeg frame",
             )
-            request = open_url.call_args.args[0]
-            payload = json.loads(request.data)
-        self.assertEqual(chosen, ("connect_tonypi", {}))
-        self.assertEqual(payload["model"], "gemini-3.5-flash-lite")
-        self.assertFalse(payload["store"])
-        self.assertEqual(request.get_header("X-goog-api-key"), "test-key")
+            payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual(result["action"], "wave")
+        self.assertEqual(len(payload["input"]), 2)
+        self.assertEqual(payload["input"][1]["type"], "image")
+        self.assertEqual(payload["tools"][0]["name"], "route_robot_request")
 
 
 if __name__ == "__main__":

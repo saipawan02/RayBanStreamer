@@ -76,9 +76,13 @@ class TonyPiSkill:
     def execute(self, name: str, arguments: dict) -> str:
         if not isinstance(arguments, dict):
             return "That command is not available."
-        if not self.connected and name not in ("connect_tonypi", "robot_status"):
-            return "No robot is connected. Please connect to TonyPi first."
         if name == "robot_action" and set(arguments) == {"action"} and isinstance(arguments["action"], str):
+            if arguments["action"] not in ACTION_NAMES:
+                return "That TonyPi action is not available."
+            if not self.connected:
+                connection = self.tools.connect_tonypi()
+                if not self.connected:
+                    return connection
             return self.tools.robot_action(arguments["action"])
         handlers = {
             "connect_tonypi": self.tools.connect_tonypi,

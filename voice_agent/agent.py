@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -31,7 +32,9 @@ START_VISUAL_COMMANDS = (
     "start this robot", "start the robot", "start robot", "connect this robot",
 )
 IDENTIFY_COMMANDS = (
-    "what robot is this", "what is this robot", "which robot is this",
+    "what robot is this", "what is this robot", "which robot is this", "what is this",
+    "who is this", "what can this robot do", "tell me about this robot",
+    "what can it do", "can this robot wave",
 )
 VISUAL_COMMANDS = START_VISUAL_COMMANDS + IDENTIFY_COMMANDS
 
@@ -63,26 +66,51 @@ class GeminiRouter:
         self.api_key = api_key
         self.model = model
 
-    def choose(
-        self, command: str, skill
-    ) -> tuple[str, dict[str, Any]] | None:
-        prompt = (
-            f"Skill instructions:\n{skill.instructions}\n"
-            f"Skill context: {skill.context}. "
-            f"Spoken request: {command}"
+    def route(self, command: str, skills, *, connected: str | None, frame: bytes | None) -> dict | None:
+        identifiers = [skill.identifier for skill in skills]
+        actions = sorted({
+            action
+            for skill in skills for tool in skill.tool_schemas
+            if tool["name"] == "robot_action"
+            for action in tool["parameters"]["properties"]["action"]["enum"]
+        })
+        descriptions = "\n".join(
+            f"{skill.identifier}: {skill.visual_description}. {skill.instructions}"
+            for skill in skills
         )
+        prompt = (
+            "Call route_robot_request exactly once. Match the spoken request to a registered robot "
+            "and an allowed action. If an image is supplied, identify one robot from that image; "
+            "use target none "
+            "if it is absent, unclear, or multiple robots are visible. For any question about the "
+            "identified robot, use intent question and give a brief factual answer based only on "
+            "the registered description and actions. Do not claim an action was performed. "
+            "If no image is supplied, use the connected robot context and do not assume another robot. "
+            f"Connected robot: {connected or 'none'}. Spoken request: {command}. "
+            f"Registered robots:\n{descriptions}"
+        )
+        inputs: list[dict] = [{"type": "text", "text": prompt}]
+        if frame is not None:
+            inputs.append({
+                "type": "image", "data": base64.b64encode(frame).decode("ascii"),
+                "mime_type": "image/jpeg",
+            })
         payload = {
-            "model": self.model, "store": False, "input": prompt,
-            "tools": skill.tool_schemas,
+            "model": self.model, "store": False, "input": inputs,
+            "tools": [{
+                "type": "function", "name": "route_robot_request",
+                "description": "Identify the robot and route the user's command or question",
+                "parameters": {"type": "object", "properties": {
+                    "target": {"type": "string", "enum": [*identifiers, "none"]},
+                    "intent": {"type": "string", "enum": ["action", "question", "unknown"]},
+                    "action": {"type": "string", "enum": [*actions, "none"]},
+                    "answer": {"type": "string"},
+                }, "required": ["target", "intent", "action", "answer"]},
+            }],
         }
         request = Request(
-            GEMINI_URL,
-            data=json.dumps(payload).encode(),
-            method="POST",
-            headers={
-                "x-goog-api-key": self.api_key,
-                "Content-Type": "application/json",
-            },
+            GEMINI_URL, data=json.dumps(payload).encode(), method="POST",
+            headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
         )
         try:
             with urlopen(request, timeout=20) as response:
@@ -91,31 +119,20 @@ class GeminiRouter:
             raise RuntimeError(f"Gemini API returned HTTP {error.code}") from error
         except (URLError, TimeoutError) as error:
             raise RuntimeError("Gemini API is unreachable") from error
-        calls = [
-            step
-            for step in result.get("steps", [])
-            if step.get("type") == "function_call"
-        ]
-        if len(calls) != 1:
+        calls = [step for step in result.get("steps", []) if step.get("type") == "function_call"]
+        if len(calls) != 1 or calls[0].get("name") != "route_robot_request":
             return None
-        call = calls[0]
-        name, arguments = call.get("name"), call.get("arguments", {})
-        if name not in {tool["name"] for tool in skill.tool_schemas} or not isinstance(
-            arguments, dict
-        ):
-            return None
-        return name, arguments
-
+        arguments = calls[0].get("arguments")
+        return arguments if isinstance(arguments, dict) else None
 
 class VoiceAgent:
     def __init__(
         self, router: GeminiRouter, skills, *, feedback: bool = True,
-        vision=None, frame_capture=capture_frame,
+        frame_capture=capture_frame,
     ):
         self.router = router
         self.skills = list(skills) if isinstance(skills, (list, tuple)) else [skills]
         self.skill = self.skills[0] if len(self.skills) == 1 else None
-        self.vision = vision
         self.frame_capture = frame_capture
         self.feedback = feedback
         self.feedback_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=8)
@@ -138,9 +155,6 @@ class VoiceAgent:
             sessions = []
         current = sessions[0] if len(sessions) == 1 else None
         if current != self.session_id:
-            for skill in self.skills:
-                skill.reset()
-            self.skill = self.skills[0] if len(self.skills) == 1 else None
             self.session_id = current
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
@@ -212,33 +226,50 @@ class VoiceAgent:
         self.last_command, self.last_at = command, now
         print(f"COMMAND: {command}", flush=True)
         try:
-            if command in VISUAL_COMMANDS:
-                if self.vision is None:
-                    message = "Camera identification is unavailable."
-                else:
-                    frame = self.frame_capture(self.session_id or "")
-                    selected = self.vision.identify(frame, self.skills)
-                    if selected is None:
-                        message = "I could not identify one registered robot. Please point at it and try again."
-                    else:
-                        self.skill = selected
-                        if command in IDENTIFY_COMMANDS:
-                            message = f"That is {selected.identifier}."
-                        else:
-                            message = selected.start()
-                self._speak(message)
-                return message
-            if self.skill is None:
-                message = "Please show me the robot and say start this robot."
-                self._speak(message)
-                return message
-            # An exact stop command remains available even if Gemini is unavailable.
-            choice = self.skill.local_choice(command) or self.router.choose(command, self.skill)
-            if choice is None:
-                message = "I did not understand that command."
+            connected = next((skill for skill in self.skills if skill.connected), None)
+            local = (connected or self.skill).local_choice(command) if (connected or self.skill) else None
+            if local and local[0] in {"connect_tonypi", "disconnect_tonypi"}:
+                message = (connected or self.skill).execute(*local)
+            elif local and local[0] == "robot_action" and local[1] == {"action": "stand"}:
+                message = connected.execute(*local) if connected else "No robot is connected."
+            elif command in ("robot status", "what robot is connected") and connected:
+                message = connected.execute("robot_status", {})
             else:
-                name, arguments = choice
-                message = self.skill.execute(name, arguments)
+                frame = None
+                if connected is None or command in IDENTIFY_COMMANDS:
+                    try:
+                        frame = self.frame_capture(self.session_id or "")
+                    except RuntimeError:
+                        message = "I need a live camera view to identify the robot."
+                        self._speak(message)
+                        return message
+                decision = self.router.route(
+                    command, self.skills, connected=connected.identifier if connected else None,
+                    frame=frame,
+                )
+                target = decision.get("target") if decision else None
+                selected = next((skill for skill in self.skills if skill.identifier == target), None)
+                if selected is None or (connected and selected is not connected):
+                    message = "I'm not sure which robot you mean. Point the glasses at it and try again."
+                elif decision.get("intent") == "action" and decision.get("action") in {
+                    action for tool in selected.tool_schemas if tool["name"] == "robot_action"
+                    for action in tool["parameters"]["properties"]["action"]["enum"]
+                }:
+                    self.skill = selected
+                    message = selected.execute("robot_action", {"action": decision["action"]})
+                elif decision.get("intent") == "question":
+                    self.skill = selected
+                    if not selected.connected:
+                        connection = selected.start()
+                        if not selected.connected:
+                            message = connection
+                        else:
+                            answer = decision.get("answer", "").strip()[:160]
+                            message = f"{answer or f'That is {selected.identifier}.'} Connected to {selected.identifier}."
+                    else:
+                        message = decision.get("answer", "").strip()[:160] or f"That is {selected.identifier}."
+                else:
+                    message = "I did not understand that command."
         except (RuntimeError, ValueError) as error:
             print(f"Agent command error: {error}", flush=True)
             message = "I could not process that command."

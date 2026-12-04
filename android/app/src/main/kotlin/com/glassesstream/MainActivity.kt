@@ -1,7 +1,10 @@
 package com.glassesstream
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioAttributes
@@ -64,8 +67,25 @@ class MainActivity : AppCompatActivity() {
     private val backendPlaybackTimeouts = mutableMapOf<String, Runnable>()
     private val backendMessageLengths = mutableMapOf<String, Int>()
     private val backendScoRequests = mutableSetOf<String>()
+    private val backendWaitingForSco = mutableMapOf<String, Runnable>()
+    private var backendScoConnected = false
     private var backendPreviousAudioMode: Int? = null
     private var backendScoReleaseTask: Runnable? = null
+    private val backendScoReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            backendScoConnected = intent.getIntExtra(
+                AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_DISCONNECTED
+            ) == AudioManager.SCO_AUDIO_STATE_CONNECTED
+            if (backendScoConnected) {
+                val ready = backendWaitingForSco.toMap()
+                backendWaitingForSco.clear()
+                ready.forEach { (id, fallback) ->
+                    backendHandler.removeCallbacks(fallback)
+                    playBackendSpeech(id)
+                }
+            }
+        }
+    }
 
     private lateinit var serverHostInput: TextInputEditText
     private lateinit var wsTokenInput: TextInputEditText
@@ -99,6 +119,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setTheme(R.style.AppTheme)
+        registerReceiver(backendScoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
 
         settingsManager = SettingsManager(this)
         manager = WearablesManager(this, lifecycleScope)
@@ -161,11 +182,7 @@ class MainActivity : AppCompatActivity() {
                     Log.i("BackendSpeech", "Synthesis completed")
                     runOnUiThread {
                         val id = utteranceId.removePrefix("backend:")
-                        if (id in backendScoRequests) {
-                            backendHandler.postDelayed({ playBackendSpeech(id) }, 1_500)
-                        } else {
-                            playBackendSpeech(id)
-                        }
+                        playWhenScoReady(id)
                     }
                 }
             }
@@ -200,6 +217,7 @@ class MainActivity : AppCompatActivity() {
                             backendScoReleaseTask?.let { backendHandler.removeCallbacks(it) }
                             backendScoReleaseTask = null
                             if (backendPreviousAudioMode == null) {
+                                backendScoConnected = false
                                 backendPreviousAudioMode = audioManager.mode
                                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                                 audioManager.startBluetoothSco()
@@ -446,6 +464,8 @@ class MainActivity : AppCompatActivity() {
         speechManager.stop()
         backendPlaybackTimeouts.values.forEach { backendHandler.removeCallbacks(it) }
         backendPlaybackTimeouts.clear()
+        backendWaitingForSco.values.forEach { backendHandler.removeCallbacks(it) }
+        backendWaitingForSco.clear()
         backendScoReleaseTask?.let { backendHandler.removeCallbacks(it) }
         backendScoReleaseTask = null
         backendPlayers.values.forEach { it.release() }
@@ -455,11 +475,24 @@ class MainActivity : AppCompatActivity() {
         }
         feedbackSpeech?.shutdown()
         feedbackSpeech = null
+        unregisterReceiver(backendScoReceiver)
         cameraManager.shutdown()
         super.onDestroy()
     }
 
     private fun backendSpeechFile(id: String) = File(cacheDir, "backend-speech-$id.wav")
+
+    private fun playWhenScoReady(id: String) {
+        if (id !in backendScoRequests || backendScoConnected) {
+            playBackendSpeech(id)
+            return
+        }
+        val fallback = Runnable {
+            if (backendWaitingForSco.remove(id) != null) playBackendSpeech(id)
+        }
+        backendWaitingForSco[id] = fallback
+        backendHandler.postDelayed(fallback, 1_500)
+    }
 
     private fun playBackendSpeech(id: String) {
         val audioManager = getSystemService(AudioManager::class.java)
@@ -518,6 +551,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishBackendSpeech(id: String, played: Boolean) {
+        backendWaitingForSco.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendPlaybackTimeouts.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendMessageLengths.remove(id)
         backendPlayers.remove(id)?.release()
@@ -545,6 +579,7 @@ class MainActivity : AppCompatActivity() {
         audioManager.stopBluetoothSco()
         audioManager.mode = backendPreviousAudioMode ?: AudioManager.MODE_NORMAL
         backendPreviousAudioMode = null
+        backendScoConnected = false
         backendScoRequests.clear()
     }
 

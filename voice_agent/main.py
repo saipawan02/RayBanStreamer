@@ -6,7 +6,7 @@ from pathlib import Path
 
 from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
 from skills.tonypi.skill import TonyPiSkill
-from vision import VisionMatcher
+from vision import FrameCache
 
 
 def main() -> int:
@@ -32,12 +32,15 @@ def main() -> int:
     args = parser.parse_args()
     load_local_env()
     skill = None
+    frame_cache = None
     try:
         router = GeminiRouter(os.environ.get("GEMINI_API_KEY", ""), args.model)
         skill = TonyPiSkill(args.robot_host, dry_run=args.dry_run)
-        vision = VisionMatcher(os.environ["GEMINI_API_KEY"], args.model)
         frame_capture = (lambda session_id: args.image.read_bytes()) if args.image else None
-        options = {"feedback": not args.no_feedback, "vision": vision}
+        if not args.text and not args.image:
+            frame_cache = FrameCache()
+            frame_capture = frame_cache.get
+        options = {"feedback": not args.no_feedback}
         if frame_capture:
             options["frame_capture"] = frame_capture
         agent = VoiceAgent(router, [skill], **options)
@@ -52,6 +55,8 @@ def main() -> int:
     except KeyboardInterrupt:
         print("Agent stopped", flush=True)
     finally:
+        if frame_cache is not None:
+            frame_cache.close()
         if skill is not None:
             skill.reset()
     return 0
