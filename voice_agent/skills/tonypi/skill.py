@@ -1,5 +1,8 @@
 """TonyPi skill registered with the voice agent."""
 from pathlib import Path
+from threading import Event
+
+from workflow import ToolFailure
 
 from .tools import ACTION_NAMES, TonyPiTools
 
@@ -28,6 +31,12 @@ TOOLS.append({
 
 class TonyPiSkill:
     identifier = "tonypi"
+    vision_tools = frozenset({"robot_action"})
+    vision_phrases = frozenset({
+        "wave", "move forward", "go forward", "move backward", "go backward",
+        "turn left", "turn right",
+    })
+    local_tools = frozenset({"connect_tonypi", "disconnect_tonypi", "robot_status", "robot_action"})
     visual_description = (
         "A white and black humanoid robot with a single round camera lens on its "
         "small, boxy head. Its broad angular white chest has a black heartbeat-line "
@@ -36,10 +45,16 @@ class TonyPiSkill:
         "feet. Identify TonyPi only when several of these features are visible."
     )
 
-    def __init__(self, host: str, *, dry_run: bool = False):
-        self.tools = TonyPiTools(host, dry_run=dry_run)
+    def __init__(self, host: str, *, dry_run: bool = False, password: str | None = None):
+        self.tools = TonyPiTools(host, dry_run=dry_run, password=password)
         self.phrases = PHRASES
         self.tool_schemas = TOOLS
+        # Other skills can consume this without duplicating robot configuration.
+        self.stream_resources = [{
+            "name": "TonyPi camera",
+            "aliases": ("tonypi", "tony pie", "tony pi"),
+            "url": f"http://{host}:8081/stream",
+        }]
 
     @property
     def instructions(self) -> str:
@@ -74,6 +89,14 @@ class TonyPiSkill:
         return self.execute("connect_tonypi", {})
 
     def execute(self, name: str, arguments: dict) -> str:
+        return self.execute_step(name, arguments, Event())
+
+    def emergency_stop(self) -> str:
+        return self.tools.robot_action("stand")
+
+    def execute_step(self, name: str, arguments: dict, cancel: Event) -> str:
+        if cancel.is_set():
+            return ToolFailure("Workflow stopped.")
         if not isinstance(arguments, dict):
             return "That command is not available."
         if name == "robot_action" and set(arguments) == {"action"} and isinstance(arguments["action"], str):
@@ -83,7 +106,7 @@ class TonyPiSkill:
                 connection = self.tools.connect_tonypi()
                 if not self.connected:
                     return connection
-            return self.tools.robot_action(arguments["action"])
+            return self.tools.robot_action(arguments["action"], cancel=cancel)
         handlers = {
             "connect_tonypi": self.tools.connect_tonypi,
             "disconnect_tonypi": self.tools.disconnect_tonypi,
@@ -92,3 +115,10 @@ class TonyPiSkill:
         if name in handlers and not arguments:
             return handlers[name]()
         return "That command is not available."
+
+
+def create_skill(settings: dict[str, str], *, dry_run: bool) -> TonyPiSkill:
+    return TonyPiSkill(
+        settings.get("TONYPI_HOST", "192.168.1.9"), dry_run=dry_run,
+        password=settings.get("TONYPI_SSH_PASSWORD"),
+    )

@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
     [string]$SinkName = 'DBOD02',
-    [int]$DevToolsPort = 9222,
+    [int]$DevToolsPort = 0,
     [switch]$Sample,
-    [string]$HtmlPath
+    [string]$HtmlPath,
+    [string]$FilePath,
+    [string]$Url
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,34 +61,51 @@ function Get-DevToolsJson([string]$Path) {
 }
 
 function Receive-CdpMessage($Socket) {
+    $timeout = New-Object Threading.CancellationTokenSource
+    $timeout.CancelAfter(15000)
     $buffer = New-Object byte[] 65536
     $stream = New-Object System.IO.MemoryStream
     do {
-        $result = $Socket.ReceiveAsync((New-Object System.ArraySegment[byte] -ArgumentList @(,$buffer)), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        $result = $Socket.ReceiveAsync((New-Object System.ArraySegment[byte] -ArgumentList @(,$buffer)), $timeout.Token).GetAwaiter().GetResult()
         if ($result.Count -gt 0) { $stream.Write($buffer, 0, $result.Count) }
     } while (-not $result.EndOfMessage)
     return [Text.Encoding]::UTF8.GetString($stream.ToArray()) | ConvertFrom-Json
 }
 
 function Send-CdpCommand($Socket, [int]$Id, [string]$Method, $Params = @{}) {
+    Write-Host "CDP send: $Method (id $Id)"
     $payload = @{ id = $Id; method = $Method; params = $Params } | ConvertTo-Json -Compress -Depth 10
     $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
     $segment = New-Object System.ArraySegment[byte] -ArgumentList @(,$bytes)
-    $Socket.SendAsync($segment, [Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $Socket.SendAsync($segment, [Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
 }
 
+$sourceUrl = $null
+if (($Sample.IsPresent + [bool]$HtmlPath + [bool]$FilePath + [bool]$Url) -gt 1) {
+    throw 'Choose exactly one source: -Sample, -HtmlPath, -FilePath, or -Url.'
+}
 if ($HtmlPath) {
     if (-not (Test-Path -LiteralPath $HtmlPath -PathType Leaf)) { throw "HTML file not found: $HtmlPath" }
     $html = Get-Content -Raw -LiteralPath $HtmlPath
+    $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($html)
 } elseif ($Sample) {
     $html = $sampleHtml
+    $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($html)
+} elseif ($FilePath) {
+    $resolvedPath = (Resolve-Path -LiteralPath $FilePath -ErrorAction Stop).Path
+    if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) { throw "File not found: $FilePath" }
+    $sourceUrl = ([Uri]$resolvedPath).AbsoluteUri
+} elseif ($Url) {
+    if ($Url -notmatch '^https?://') {
+        throw 'Chrome Cast URL sources must use http:// or https://. RTSP is not supported directly by Chrome tabs.'
+    }
+    $sourceUrl = $Url
 } else {
-    throw 'Pass -Sample or -HtmlPath <file.html>.'
+    throw 'Pass one source: -Sample, -HtmlPath <file.html>, -FilePath <file.pdf>, or -Url <http(s)-url>.'
 }
 
 $chrome = Get-ChromePath
 $profile = Join-Path $env:TEMP "makers-lab-cast-$PID"
-$dataUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($html)
 $chromeProcess = $null
 $socket = $null
 $castSinkName = $SinkName
@@ -94,8 +113,17 @@ $castSinkName = $SinkName
 try {
     $chromeProcess = Start-Process -FilePath $chrome -ArgumentList @(
         "--remote-debugging-port=$DevToolsPort", "--user-data-dir=$profile",
-        '--new-window', '--no-first-run', '--no-default-browser-check', $dataUrl
+        '--new-window', '--no-first-run', '--no-default-browser-check', $sourceUrl
     ) -PassThru
+
+    if ($DevToolsPort -eq 0) {
+        $portFile = Join-Path $profile 'DevToolsActivePort'
+        for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $portFile); $i++) {
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not (Test-Path -LiteralPath $portFile)) { throw 'Dedicated Chrome debugging port did not become available.' }
+        $DevToolsPort = [int](Get-Content -LiteralPath $portFile -TotalCount 1)
+    }
 
     $version = $null
     for ($i = 0; $i -lt 30 -and -not $version; $i++) {
@@ -105,21 +133,26 @@ try {
 
     $target = $null
     for ($i = 0; $i -lt 30 -and -not $target; $i++) {
-        $target = @(Get-DevToolsJson '/json/list') | Where-Object { $_.type -eq 'page' -and $_.webSocketDebuggerUrl } | Select-Object -First 1
+        $targets = Get-DevToolsJson '/json/list'
+        $target = $targets | Where-Object { $_.type -eq 'page' -and $_.webSocketDebuggerUrl } | Select-Object -First 1
         if (-not $target) { Start-Sleep -Milliseconds 250 }
     }
     if (-not $target) { throw 'Could not find the dedicated Chrome tab.' }
 
     $socket = New-Object Net.WebSockets.ClientWebSocket
-    $socket.ConnectAsync([Uri]$target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $socket.ConnectAsync([Uri]$target.webSocketDebuggerUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult() | Out-Null
     $nextId = 1
     Send-CdpCommand $socket $nextId 'Cast.enable'
     $enableId = $nextId; $nextId++
     $sinks = @()
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $message = Receive-CdpMessage $socket
-        if ($message.method -eq 'Cast.sinksUpdated') { $sinks = @($message.params.sinks); break }
+        try { $message = Receive-CdpMessage $socket } catch { break }
+        Write-Host ('CDP discovery: ' + ($message | ConvertTo-Json -Compress -Depth 6))
+        if ($message.method -eq 'Cast.sinksUpdated') {
+            $sinks = @($message.params.sinks)
+            if ($sinks | Where-Object { $_.name -like "*$SinkName*" }) { break }
+        }
         if ($message.id -eq $enableId -and $message.error) { throw ($message.error.message) }
     }
     $sink = $sinks | Where-Object { $_.name -eq $SinkName } | Select-Object -First 1
@@ -139,8 +172,11 @@ try {
             break
         }
     }
-    Write-Host "Casting '$($target.title)' to '$($sink.name)'. Press Enter to stop." -ForegroundColor Green
+    Write-Output "CAST_READY Casting '$($target.title)' to '$($sink.name)'. Press Enter to stop."
     [Console]::ReadLine() | Out-Null
+}
+catch {
+    Write-Output ('CAST_ERROR ' + $_.Exception.Message)
 }
 finally {
     if ($socket -and $socket.State -eq [Net.WebSockets.WebSocketState]::Open) {

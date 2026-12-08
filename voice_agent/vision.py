@@ -41,7 +41,7 @@ class FrameCache:
                 self.stopped.wait(0.5)
                 continue
             command = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+                os.environ.get("FFMPEG_PATH", "ffmpeg"), "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
                 "-i", RTSP_URL, "-map", "0:v:0", "-vf", "fps=2", "-q:v", "5",
                 "-f", "mjpeg", "pipe:1",
             ]
@@ -107,7 +107,7 @@ def capture_frame(session_id: str) -> bytes:
     if sessions != [session_id]:
         raise RuntimeError("The active camera stream does not match these glasses")
     command = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+        os.environ.get("FFMPEG_PATH", "ffmpeg"), "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
         "-skip_frame", "nokey",
         "-i", RTSP_URL, "-map", "0:v:0", "-frames:v", "1",
         "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",

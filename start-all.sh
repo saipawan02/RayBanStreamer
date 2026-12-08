@@ -166,7 +166,50 @@ else
 fi
 echo ""
 
-# 4. Start FFplay to view the stream
+# 4. Start Voice Agent
+echo "=================================================="
+echo "Starting Voice Agent (transcription and skills)..."
+echo "=================================================="
+cd "$SCRIPT_DIR/voice_agent"
+
+if [ ! -d ".venv" ]; then
+    echo "Creating voice-agent virtual environment..."
+    python3 -m venv .venv
+fi
+if ! .venv/bin/python -c 'import vosk, paramiko, jsonschema, langgraph.graph' >/dev/null 2>&1; then
+    .venv/bin/python -m pip install -q -r requirements.txt
+fi
+
+if [ -f ".env" ] && grep -q '^GEMINI_API_KEY=.' .env; then
+    VOICE_AGENT_CONFIGURED=1
+elif [ -n "${GEMINI_API_KEY:-}" ]; then
+    VOICE_AGENT_CONFIGURED=1
+else
+    VOICE_AGENT_CONFIGURED=0
+fi
+
+if [ "$VOICE_AGENT_CONFIGURED" -eq 1 ]; then
+    if [ -f /tmp/voice_agent.pid ] && ps -p "$(cat /tmp/voice_agent.pid)" > /dev/null 2>&1; then
+        echo -e "${YELLOW}⚠ Voice Agent already running${NC}"
+    else
+        nohup .venv/bin/python main.py > /tmp/voice_agent.log 2>&1 &
+        VOICE_AGENT_PID=$!
+        echo $VOICE_AGENT_PID > /tmp/voice_agent.pid
+        sleep 2
+        if ps -p "$VOICE_AGENT_PID" > /dev/null 2>&1; then
+            echo -e "${GREEN}✓ Voice Agent started (PID: $VOICE_AGENT_PID)${NC}"
+            echo "  Logs: /tmp/voice_agent.log"
+        else
+            echo -e "${RED}✗ Voice Agent failed to start${NC}"
+            tail -n 40 /tmp/voice_agent.log
+        fi
+    fi
+else
+    echo -e "${YELLOW}⚠ Voice Agent not started: configure GEMINI_API_KEY in voice_agent/.env${NC}"
+fi
+echo ""
+
+# 5. Start FFplay to view the stream
 echo "=================================================="
 echo "Starting FFplay (stream viewer)..."
 echo "=================================================="

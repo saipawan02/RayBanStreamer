@@ -1,7 +1,7 @@
 # TonyPi skill
 
 Use this skill for spoken requests to connect, control, stop, disconnect, or check TonyPi.
-Choose exactly one declared tool per request. If the request is unrelated or unclear, call no tool.
+Use a TonyPi tool only when the current workflow step calls for it.
 
 Use `robot_action` for `forward`, `backward`, `turn_left`, `turn_right`, `stand`, and `wave`. When no robot is connected, the agent identifies TonyPi from a recent camera frame before dispatching the action; the skill connects automatically. Later actions reuse the connection. Questions about the identified robot also establish the connection. Use `connect_tonypi` for an explicit connection request, `robot_status` for connection questions, and `disconnect_tonypi` to stop and forget TonyPi. Map “stop” to `stand`. Never invent an action.
 

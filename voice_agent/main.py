@@ -1,30 +1,33 @@
-"""Launch the glasses agent with the TonyPi skill."""
+"""Launch the glasses agent with the enabled skill packages."""
 import argparse
-import os
 import sys
 from pathlib import Path
 
 from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
-from skills.cast_projector.skill import CastProjectorSkill
-from skills.tonypi.skill import TonyPiSkill
+from skills.registry import load_skills
 from vision import FrameCache
 
 
 def main() -> int:
+    settings = load_local_env()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--robot-host", default="192.168.1.9")
+    parser.add_argument("--robot-host", default=settings.get("TONYPI_HOST", "192.168.1.9"))
     parser.add_argument(
         "--projector-sink-name",
-        default=os.environ.get("CAST_SINK_NAME", "DBOD02"),
+        default=settings.get("CAST_SINK_NAME", "DBOD02"),
         help="Google Cast receiver name (default: DBOD02)",
     )
     parser.add_argument(
-        "--model", default=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        "--model", default=settings.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    )
+    parser.add_argument(
+        "--thinking-level", choices=("minimal", "low", "medium", "high"),
+        default=settings.get("GEMINI_THINKING_LEVEL", "high"),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="print robot actions without contacting TonyPi",
+        help="use the skills' dry-run mode without operating devices",
     )
     parser.add_argument(
         "--no-feedback", action="store_true", help="do not speak to glasses"
@@ -34,17 +37,20 @@ def main() -> int:
         action="append",
         help="test final transcription without RTSP or Vosk; repeatable",
     )
+    parser.add_argument(
+        "--open-vocabulary", action="store_true",
+        help="recognize freely worded requests without restricting them to skill phrases",
+    )
     parser.add_argument("--image", type=Path, help="JPEG frame for testing visual commands")
     args = parser.parse_args()
-    load_local_env()
+    settings.update(TONYPI_HOST=args.robot_host, CAST_SINK_NAME=args.projector_sink_name)
     skills = []
     frame_cache = None
     try:
-        router = GeminiRouter(os.environ.get("GEMINI_API_KEY", ""), args.model)
-        skills = [
-            TonyPiSkill(args.robot_host, dry_run=args.dry_run),
-            CastProjectorSkill(sink_name=args.projector_sink_name),
-        ]
+        router = GeminiRouter(settings.get("GEMINI_API_KEY", ""), args.model, args.thinking_level)
+        skills = load_skills(settings, dry_run=args.dry_run)
+        print(f"Gemini model={router.model} thinking={router.thinking_level}; "
+              f"skills={', '.join(skill.identifier for skill in skills)}", flush=True)
         frame_capture = (lambda session_id: args.image.read_bytes()) if args.image else None
         if not args.text and not args.image:
             frame_cache = FrameCache()
@@ -57,7 +63,7 @@ def main() -> int:
             for text in args.text:
                 agent.handle_transcript(text)
         else:
-            listen_rtsp(agent, MODEL_PATH)
+            listen_rtsp(agent, MODEL_PATH, open_vocabulary=args.open_vocabulary)
     except (ValueError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1

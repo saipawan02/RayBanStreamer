@@ -9,13 +9,13 @@
 
 ## Build and Development Commands
 
-- `./start-all.sh` starts the local streaming stack. Use `./check-services.sh` to check it and `./stop-all.sh` to shut it down.
+- `./start-all.sh` starts the local streaming stack and the configured voice agent. Use `./check-services.sh` to check the backend and `./stop-all.sh` to shut everything down. The voice agent requires `GEMINI_API_KEY` in `voice_agent/.env` or the environment; its log and PID are `/tmp/voice_agent.log` and `/tmp/voice_agent.pid`.
 - `cd android && ./gradlew assembleDebug testDebugUnitTest` builds the debug APK and runs JVM unit tests. Run `./gradlew installDebug` from `android/` to install on an ADB-connected device.
 - From each of `server/telemetry/` and `gpu/`, run `python -m pip install -e '.[dev]'` in a virtual environment, then `python -m pytest -q`.
 - Run `ruff check .` from each Python package directory to use its Ruff configuration.
 - From `voice_agent/`, install dependencies with `python -m pip install -r requirements.txt` and run `python -m unittest discover -s tests`.
 
-When adding or changing a voice-agent skill, update `voice_agent/skills/<skill_name>/` and register it in `voice_agent/main.py`. Do not create voice-agent skill packages under `project_tools/`; that directory is reserved for project utilities and test scripts.
+Add voice-agent skills under `voice_agent/skills/<skill_name>/`. The launcher discovers packages that export `create_skill(settings, *, dry_run)` from `skill.py`. Keep device actions in the skill package and shared code in the voice runtime. `project_tools/` is reserved for project utilities and test scripts.
 
 ## Coding Style
 

@@ -41,6 +41,7 @@ AUDIO_PRIME_DURATION_SEC = 2.0  # Seconds of silence to prime
 AUDIO_SAMPLE_RATE = 48000
 AUDIO_CHANNELS = 1
 AUDIO_SAMPLE_SIZE = 2  # 16-bit = 2 bytes
+MEDIAMTX_RTMP_URL = os.environ.get("MEDIAMTX_RTMP_URL", "rtmp://127.0.0.1:1935/glasses")
 
 # Active FFmpeg processes and state
 ffmpeg_processes: dict[str, subprocess.Popen] = {}
@@ -422,7 +423,7 @@ async def audio_only_websocket(websocket: WebSocket, session_id: str, sample_rat
                         'ffmpeg', '-hide_banner', '-loglevel', 'warning',
                         '-f', 's16le', '-ar', str(sample_rate), '-ac', '1', '-i', 'pipe:0',
                         '-map', '0:a:0', '-c:a', 'aac', '-b:a', '96k',
-                        '-f', 'flv', 'rtmp://127.0.0.1:1935/glasses',
+                        '-f', 'flv', MEDIAMTX_RTMP_URL,
                     ],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file,
                     bufsize=0,
@@ -664,8 +665,14 @@ async def start_ffmpeg(session_id: str, sample_rate: int = AUDIO_SAMPLE_RATE) ->
         # Explicit stream mapping
         '-map', '0:v:0',
         '-map', '1:a:0',
-        # Video: copy
-        '-c:v', 'copy',
+        # Transcode HEVC to H.264 so browser HLS players can decode the dashboard stream.
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-tune', 'zerolatency',
+        '-pix_fmt', 'yuv420p',
+        # HLS segments close at keyframes; do not leave x264's ~10s GOP default.
+        '-force_key_frames', 'expr:gte(t,n_forced*1)',
+        '-sc_threshold', '0',
         # Audio: encode to AAC
         '-c:a', 'aac',
         '-b:a', '128k',
@@ -673,7 +680,7 @@ async def start_ffmpeg(session_id: str, sample_rate: int = AUDIO_SAMPLE_RATE) ->
         '-flush_packets', '1',
         # Output to RTMP
         '-f', 'flv',
-        'rtmp://127.0.0.1:1935/glasses'
+        MEDIAMTX_RTMP_URL
     ]
 
     log.info(f"FFmpeg command: {' '.join(cmd)}")

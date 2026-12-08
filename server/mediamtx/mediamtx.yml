@@ -11,6 +11,13 @@ rtmp: yes
 rtmpAddress: :1935
 hls: yes
 hlsAddress: :8888
+# Use regular MPEG-TS HLS for broad browser/player compatibility. Low-latency
+# HLS can expose gap.mp4 placeholders while a live stream is warming up;
+# hls.js treats those requests as fatal on this dashboard.
+hlsVariant: mpegts
+hlsAlwaysRemux: true
+hlsSegmentDuration: 1s
+hlsSegmentCount: 5
 webrtc: no
 
 rtsp: yes

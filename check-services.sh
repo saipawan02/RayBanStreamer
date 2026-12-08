@@ -50,6 +50,15 @@ else
     echo -e "${RED}✗ Not running${NC}"
 fi
 
+# Voice Agent
+echo -n "Voice Agent:             "
+if [ -f /tmp/voice_agent.pid ] && ps -p "$(cat /tmp/voice_agent.pid)" > /dev/null 2>&1; then
+    PID=$(cat /tmp/voice_agent.pid)
+    echo -e "${GREEN}✓ Running (PID: $PID)${NC}"
+else
+    echo -e "${RED}✗ Not running${NC}"
+fi
+
 echo ""
 echo "=================================================="
 echo "  Network Ports"
@@ -115,5 +124,6 @@ echo "View stream:        ffplay rtsp://localhost:8554/glasses"
 echo "Test pattern:       ./project_tools/synthetic_publisher.sh localhost test-passphrase"
 echo "Telemetry logs:     tail -f /tmp/telemetry.log"
 echo "Relay logs:         tail -f /tmp/task8_relay.log"
+echo "Voice Agent logs:   tail -f /tmp/voice_agent.log"
 echo "MediaMTX logs:      docker logs -f mediamtx"
 echo ""

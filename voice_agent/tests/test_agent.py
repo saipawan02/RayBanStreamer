@@ -5,9 +5,11 @@ import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import agent as module
+from skills.registry import load_skills
 from skills.tonypi.skill import TonyPiSkill
 
 
@@ -16,13 +18,19 @@ class FakeRouter:
         self.target = "tonypi"
         self.calls = []
 
-    def route(self, command, skills, *, connected, frame):
+    def route(self, command, skills, *, connected, frame, history, timeout):
         self.calls.append((command, connected, frame))
+        if history:
+            return None
         if "wave" in command:
-            return {"target": self.target, "intent": "action", "action": "wave", "answer": ""}
+            if self.target == "none":
+                return {"answer": "I'm not sure which robot you mean."}
+            return {"name": "robot_action", "arguments": {"action": "wave"},
+                    "id": "wave-1", "history": []}
         return {
-            "target": self.target, "intent": "question", "action": "none",
-            "answer": "That is TonyPi.",
+            "name": "identify_device",
+            "arguments": {"target": self.target, "answer": "That is TonyPi."},
+            "id": "identify-1", "history": [],
         }
 
 
@@ -44,7 +52,7 @@ class AgentTests(unittest.TestCase):
 
     def test_question_identifies_connects_and_retains_connection(self):
         self.assertIsNone(self.agent.handle_transcript("what is this"))
-        self.assertIn("Connected to tonypi", self.agent.handle_transcript("Hey Glasses, what is this"))
+        self.assertIn("Connected to TonyPi", self.agent.handle_transcript("Hey Glasses, what is this"))
         self.assertTrue(self.skill.connected)
         self.assertEqual(self.captures, ["session-one"])
         with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
@@ -88,10 +96,10 @@ class AgentTests(unittest.TestCase):
 
     def test_invalid_action_is_rejected_before_connection(self):
         self.router.route = lambda *args, **kwargs: {
-            "target": "tonypi", "intent": "action", "action": "fly", "answer": "",
+            "name": "robot_action", "arguments": {"action": "fly"}, "id": "bad-1",
         }
         with patch.object(self.skill.tools, "connect_tonypi") as connect:
-            self.assertIn("did not understand", self.agent.handle_transcript("Hey Glasses, fly"))
+            self.assertIn("action is unavailable", self.agent.handle_transcript("Hey Glasses, fly"))
             connect.assert_not_called()
 
     def test_feedback_does_not_block_next_command(self):
@@ -105,12 +113,55 @@ class AgentTests(unittest.TestCase):
             release.set()
             live_agent.feedback_queue.join()
 
+    def test_stop_interrupts_motion_and_discards_commands_queued_before_it(self):
+        moving = threading.Event()
+        responses = []
+        self.skill.tools.pulse_seconds = 5
+        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
+        self.router.route = Mock(return_value={
+            "name": "robot_action", "arguments": {"action": "forward"},
+            "id": "move-1", "history": [],
+        })
+        epoch = self.agent.command_epoch
+
+        def send(action):
+            if action == "forward":
+                moving.set()
+
+        with patch.object(self.skill.tools, "_send_action", side_effect=send) as sent:
+            worker = threading.Thread(
+                target=lambda: responses.append(self.agent.handle_transcript("Hey Glasses, move forward")),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(moving.wait(2))
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, stop"), "TonyPi is standing still.")
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(responses, ["Workflow stopped."])
+            self.assertIsNone(self.agent.handle_command("move backward", epoch=epoch))
+        actions = [call.args[0] for call in sent.call_args_list]
+        self.assertEqual(actions[0], "forward")
+        self.assertTrue(all(action == "stand" for action in actions[1:]))
+        self.router.route.assert_called_once()
+
+    def test_workflow_halts_on_ambiguous_motion_failure(self):
+        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
+        self.router.route = Mock(return_value={
+            "name": "robot_action", "arguments": {"action": "forward"},
+            "id": "move-1", "history": [],
+        })
+        with patch.object(self.skill.tools, "_send_action", side_effect=[TimeoutError(), None]) as send:
+            self.assertIn("did not confirm", self.agent.handle_transcript("Hey Glasses, move forward"))
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["forward", "stand"])
+        self.router.route.assert_called_once()
+
 
 class GeminiTests(unittest.TestCase):
-    def test_one_request_contains_command_image_and_route_tool(self):
+    def test_request_contains_command_image_actual_tools_and_high_thinking(self):
         response = io.BytesIO(json.dumps({"steps": [{
-            "type": "function_call", "name": "route_robot_request",
-            "arguments": {"target": "tonypi", "intent": "action", "action": "wave", "answer": ""},
+            "type": "function_call", "name": "robot_action", "id": "wave-1",
+            "arguments": {"action": "wave"},
         }]}).encode())
         with patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.return_value = response
@@ -119,10 +170,112 @@ class GeminiTests(unittest.TestCase):
                 connected=None, frame=b"jpeg frame",
             )
             payload = json.loads(open_url.call_args.args[0].data)
-        self.assertEqual(result["action"], "wave")
-        self.assertEqual(len(payload["input"]), 2)
-        self.assertEqual(payload["input"][1]["type"], "image")
-        self.assertEqual(payload["tools"][0]["name"], "route_robot_request")
+        self.assertEqual(result["arguments"]["action"], "wave")
+        self.assertEqual(len(payload["input"][0]["content"]), 2)
+        self.assertEqual(payload["input"][0]["content"][1]["type"], "image")
+        self.assertIn("robot_action", {tool["name"] for tool in payload["tools"]})
+        self.assertEqual(payload["generation_config"]["thinking_level"], "high")
+
+    def test_new_skill_uses_model_selected_tool_without_a_camera(self):
+        tool = {
+            "type": "function", "name": "read_timer", "description": "Read the timer",
+            "parameters": {"type": "object", "properties": {}},
+        }
+        timer = SimpleNamespace(
+            identifier="timer", instructions="Read the timer.", tool_schemas=[tool],
+            execute=Mock(return_value="Five minutes."),
+        )
+        router = module.GeminiRouter("test-key", "test-model")
+        frame_capture = Mock(side_effect=AssertionError("Timer must not need a camera"))
+        agent = module.VoiceAgent(router, [timer], feedback=False, frame_capture=frame_capture)
+        responses = [
+            io.BytesIO(json.dumps({"steps": [{
+                "type": "function_call", "name": "read_timer", "id": "timer-1", "arguments": {},
+            }]}).encode()),
+            io.BytesIO(b'{"steps": []}'),
+        ]
+        with patch.object(module, "get_json", return_value={"sessions": []}), \
+             patch.object(module, "record_event"), patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.side_effect = responses
+            self.assertEqual(agent.handle_transcript("Hey Glasses, how long is left?"), "Five minutes.")
+            self.assertEqual(json.loads(open_url.call_args.args[0].data)["tools"], [tool])
+        timer.execute.assert_called_once_with("read_timer", {})
+        frame_capture.assert_not_called()
+
+    def test_model_chains_tools_across_skills_using_actual_results(self):
+        tools = [{
+            "type": "function", "name": name, "description": name,
+            "parameters": {"type": "object", "properties": {}},
+        } for name in ("read_timer", "read_temperature")]
+        skills = [
+            SimpleNamespace(identifier=tool["name"], instructions=tool["description"],
+                            tool_schemas=[tool], execute=Mock(return_value=result))
+            for tool, result in zip(tools, ("Five minutes", "21 C"))
+        ]
+        history = [
+            {"type": "thought", "signature": "opaque"},
+            {"type": "function_call", "name": "read_timer", "id": "timer-1", "arguments": {}},
+        ]
+        responses = [
+            {"steps": history},
+            {"steps": [{"type": "function_call", "name": "read_temperature",
+                        "id": "temp-1", "arguments": {}}]},
+            {"steps": [{"type": "model_output", "content": [
+                {"type": "text", "text": "Five minutes left and 21 C."},
+            ]}]},
+        ]
+        router = module.GeminiRouter("test-key", "test-model")
+        agent = module.VoiceAgent(router, skills, feedback=False)
+        with patch.object(module, "get_json", return_value={}), patch.object(module, "record_event"), \
+             patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.side_effect = [
+                io.BytesIO(json.dumps(response).encode()) for response in responses
+            ]
+            self.assertEqual(agent.handle_transcript("Hey Glasses, time and temperature"),
+                             "Five minutes left and 21 C.")
+            continued = json.loads(open_url.call_args_list[1].args[0].data)["input"]
+            self.assertEqual(continued[1:3], history)
+            self.assertEqual(continued[3]["call_id"], "timer-1")
+            self.assertEqual(continued[3]["result"][0]["text"], "Five minutes")
+        for skill in skills:
+            skill.execute.assert_called_once_with(skill.identifier, {})
+
+    def test_loader_applies_configuration_and_skill_selection(self):
+        [robot] = load_skills({
+            "VOICE_AGENT_SKILLS": "tonypi", "TONYPI_HOST": "192.0.2.10",
+        }, dry_run=True)
+        self.assertEqual(robot.identifier, "tonypi")
+        self.assertEqual(robot.tools.host, "192.0.2.10")
+        self.assertTrue(robot.tools.dry_run)
+
+    def test_flow_stops_at_tool_limit(self):
+        from workflow import ExecutionFlow
+
+        def decide(frame, history, timeout):
+            return {"name": "observe", "id": str(len(history)), "history": history}
+
+        run_step = Mock(return_value=("Observation received.", None))
+        result = ExecutionFlow(max_steps=2).run(
+            cancel=threading.Event(), frame=None, decide=decide, execute=run_step, emit=Mock(),
+        )
+        self.assertIn("action limit", result)
+        self.assertEqual(run_step.call_count, 2)
+
+    def test_model_retry_does_not_repeat_previous_tool(self):
+        from workflow import ExecutionFlow, TransientModelError
+
+        decide = Mock(side_effect=[
+            {"name": "move", "id": "move-1", "history": []},
+            TransientModelError("temporary outage"),
+            {"answer": "Movement command accepted."},
+        ])
+        run_step = Mock(return_value=("Movement command accepted.", None))
+        result = ExecutionFlow().run(
+            cancel=threading.Event(), frame=None, decide=decide, execute=run_step, emit=Mock(),
+        )
+        self.assertEqual(result, "Movement command accepted.")
+        run_step.assert_called_once()
+        self.assertEqual(decide.call_args_list[1].args[1], decide.call_args_list[2].args[1])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Makers Lab Control Room</title>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <style>
+    :root { color-scheme: dark; --bg: #08101d; --panel: #101b2b; --line: #22334a; --text: #f1f6ff; --muted: #8fa3bd; --cyan: #54d7ff; --green: #55df9b; --amber: #ffc857; --red: #ff7187; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; color: var(--text); background: radial-gradient(circle at 80% 0%, #173457 0, transparent 38%), var(--bg); font: 15px/1.5 Inter, ui-sans-serif, system-ui, sans-serif; }
+    main { width: min(1440px, calc(100% - 36px)); margin: 0 auto; padding: 30px 0 50px; }
+    header { display: flex; align-items: end; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
+    h1, h2, p { margin: 0; } h1 { font-size: clamp(1.7rem, 4vw, 3rem); letter-spacing: -.04em; } h2 { font-size: 1rem; letter-spacing: .02em; } .eyebrow { color: var(--cyan); font-size: .76rem; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; } .sub { color: var(--muted); margin-top: 5px; }
+    .pulse { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: .85rem; } .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 16px var(--green); } .dot.off { background: var(--red); box-shadow: none; }
+    .grid { display: grid; grid-template-columns: 1.35fr .65fr; gap: 18px; } .panel { border: 1px solid var(--line); border-radius: 18px; background: color-mix(in srgb, var(--panel) 91%, transparent); box-shadow: 0 18px 50px #0003; overflow: hidden; } .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 18px; border-bottom: 1px solid var(--line); } .panel-body { padding: 18px; }
+    .player { position: relative; aspect-ratio: 16 / 9; width: 100%; background: #03070d; display: block; } video { width: 100%; height: 100%; object-fit: contain; } .player.audio-only { background: radial-gradient(circle, #123451, #03070d 70%); } .player-message { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; color: var(--muted); text-align: center; font-size: 1rem; pointer-events: none; } .player-message strong { display: block; color: var(--text); font-size: 1.25rem; margin-bottom: 4px; } .player-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; color: var(--muted); font-size: .82rem; background: #0b1422; }
+    [hidden] { display: none !important; }
+    button { border: 1px solid #315270; border-radius: 9px; padding: 8px 12px; color: var(--text); background: #17283e; cursor: pointer; } button:hover { border-color: var(--cyan); background: #1b3854; }
+    .status-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; } .status { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: #0b1524; } .status strong { display: block; margin-top: 5px; font-size: 1.05rem; } .status small { color: var(--muted); } .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); }
+    .events { grid-column: 1 / -1; } .event-list { max-height: 430px; overflow: auto; } .event { display: grid; grid-template-columns: 90px 110px 1fr; gap: 12px; padding: 11px 2px; border-bottom: 1px solid #1b2a3d; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .82rem; } .event:last-child { border: 0; } .event-time, .event-kind { color: var(--muted); } .event-kind { color: var(--cyan); } .event-data { color: #d8e6f8; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .empty { color: var(--muted); padding: 30px 0; text-align: center; } .links { display: flex; flex-wrap: wrap; gap: 8px; } a { color: var(--cyan); }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .events { grid-column: auto; } header { align-items: start; flex-direction: column; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="eyebrow">Makers Lab / Live Session</div><h1>Control Room</h1><p class="sub">Camera, audio, voice recognition, and agent tool calls in one place.</p></div>
+    <div class="pulse"><span id="overallDot" class="dot"></span><span id="updated">Connecting…</span></div>
+  </header>
+  <section class="grid">
+    <article class="panel">
+      <div class="panel-head"><div><h2>Live camera + audio</h2><p class="sub">MediaMTX HLS stream</p></div><button id="reloadVideo">Reload stream</button></div>
+      <div id="player" class="player"><video id="video" controls autoplay muted playsinline disableremoteplayback controlslist="noremoteplayback"></video><div id="playerMessage" class="player-message"><div><strong>No active stream</strong>Start the glasses audio or camera stream.</div></div></div>
+      <div class="player-note"><span id="streamState">Waiting for the glasses stream…</span><button id="toggleAudio">Unmute audio</button></div>
+    </article>
+    <article class="panel">
+      <div class="panel-head"><div><h2>Services</h2><p class="sub">Live reachability</p></div></div>
+      <div class="panel-body"><div class="status-grid">
+        <div class="status" data-service="glasses-telemetry"><small>Telemetry</small><strong id="telemetry">—</strong><button data-service="glasses-telemetry" data-action="start">Start</button><button data-service="glasses-telemetry" data-action="stop">Stop</button></div>
+        <div class="status" data-service="glasses-relay"><small>Relay</small><strong id="relay">—</strong><button data-service="glasses-relay" data-action="start">Start</button><button data-service="glasses-relay" data-action="stop">Stop</button></div>
+        <div class="status" data-service="mediamtx"><small>MediaMTX</small><strong id="media">—</strong><button data-service="mediamtx" data-action="start">Start</button><button data-service="mediamtx" data-action="stop">Stop</button></div>
+      </div><div class="links" style="margin-top:18px"><a href="http://127.0.0.1:8000/docs" target="_blank">Telemetry API</a><a href="http://127.0.0.1:8001/docs" target="_blank">Relay API</a><a href="http://127.0.0.1:8888" target="_blank">MediaMTX HLS</a></div></div>
+    </article>
+    <article class="panel events">
+      <div class="panel-head"><div><h2>Agent activity</h2><p class="sub">Transcripts, normalized commands, tool calls, and responses</p></div><span id="eventCount" class="sub">0 events</span></div>
+      <div class="panel-body"><div id="events" class="event-list"><div class="empty">Waiting for voice-agent events…</div></div></div>
+    </article>
+  </section>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const video = $('video');
+  let hls;
+  let streamUrl = '';
+  function mountStream() {
+    if (!streamUrl) return;
+    if (hls) hls.destroy();
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = streamUrl;
+    } else if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true, lowLatencyMode: true });
+      hls.loadSource(streamUrl); hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => { $('streamState').textContent = 'Stream ready — press play if autoplay is blocked.'; });
+      hls.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) $('streamState').textContent = 'Stream unavailable — start the camera stream on the phone.'; });
+    } else { $('streamState').textContent = 'This browser cannot play HLS.'; }
+  }
+  let mountedUrl = '';
+  function showPlayerMessage(title, detail, audioOnly = false) {
+    $('player').classList.toggle('audio-only', audioOnly);
+    $('playerMessage').innerHTML = `<div><strong>${escapeHtml(title)}</strong>${escapeHtml(detail)}</div>`;
+    $('playerMessage').hidden = false;
+  }
+  function clearStream() {
+    if (hls) { hls.destroy(); hls = null; }
+    video.pause(); video.removeAttribute('src'); video.load(); mountedUrl = '';
+    $('player').classList.remove('audio-only');
+    showPlayerMessage('No active stream', 'Start the glasses audio or camera stream.');
+    $('toggleAudio').disabled = true;
+    $('streamState').textContent = 'No active stream.';
+  }
+  function streamReady(hasVideo) {
+    $('toggleAudio').disabled = false;
+    if (hasVideo) {
+      $('player').classList.remove('audio-only');
+      $('playerMessage').hidden = true;
+      $('streamState').textContent = 'Video and audio stream active.';
+    } else {
+      showPlayerMessage('Audio-only stream active', 'Click “Unmute audio” to listen.', true);
+      $('streamState').textContent = 'Audio-only stream active.';
+    }
+  }
+  function mountStream() {
+    if (!streamUrl) { clearStream(); return; }
+    if (hls) hls.destroy();
+    mountedUrl = streamUrl;
+    // Prefer local MediaSource decoding so tab mirroring captures the frames.
+    if (!(window.Hls && Hls.isSupported()) && video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = streamUrl;
+      video.onloadedmetadata = () => streamReady(video.videoWidth > 0 && video.videoHeight > 0);
+    } else if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true, lowLatencyMode: false, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, maxLiveSyncPlaybackRate: 1.2 });
+      hls.loadSource(streamUrl); hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
+        const hasVideo = (data.levels || []).some(level => Boolean(level.videoCodec));
+        streamReady(hasVideo);
+        video.play().catch(() => { $('streamState').textContent = 'Press play to start the stream.'; });
+      });
+      hls.on(Hls.Events.ERROR, (_, data) => {
+        if (data.fatal) {
+          showPlayerMessage('Stream unavailable', 'The active stream could not be decoded.');
+          $('streamState').textContent = 'Stream playback unavailable.';
+        }
+      });
+    } else {
+      $('streamState').textContent = 'This browser cannot play HLS.';
+    }
+  }
+  $('toggleAudio').disabled = true;
+  $('toggleAudio').onclick = () => { video.muted = !video.muted; $('toggleAudio').textContent = video.muted ? 'Unmute audio' : 'Mute audio'; if (!video.muted) video.play().catch(() => {}); };
+  $('reloadVideo').onclick = mountStream;
+  document.querySelectorAll('button[data-action]').forEach(button => button.onclick = async () => { button.disabled = true; try { await fetch(`/api/services/${button.dataset.service}/${button.dataset.action}`, { method: 'POST' }); await refreshServices(); await refreshStatus(); } finally { button.disabled = false; } });
+  function setStatus(id, value) { const el = $(id); el.textContent = value; el.className = value === 'online' ? 'ok' : 'bad'; }
+  async function refreshStatus() {
+    try { const r = await fetch('/api/status', { cache: 'no-store' }); const s = await r.json(); const mediaReachable = s.media.ok || s.media.status === 401; setStatus('telemetry', s.telemetry.ok ? 'online' : 'offline'); setStatus('relay', s.relay.ok ? 'online' : 'offline'); setStatus('media', mediaReachable ? 'online' : 'offline'); streamUrl = s.streams.hls; if (!video.src) mountStream(); const all = s.telemetry.ok && s.relay.ok && mediaReachable; $('overallDot').classList.toggle('off', !all); $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`; } catch { $('updated').textContent = 'Dashboard API unavailable'; }
+  }
+  async function refreshStatus() {
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      const s = await r.json();
+      const mediaReachable = s.media.ok || s.media.status === 401;
+      const activeSessions = Number(s.relay?.data?.active_sessions || 0);
+      const streamActive = s.relay.ok && activeSessions > 0;
+      setStatus('telemetry', s.telemetry.ok ? 'online' : 'offline');
+      setStatus('relay', s.relay.ok ? 'online' : 'offline');
+      setStatus('media', mediaReachable ? 'online' : 'offline');
+      streamUrl = s.streams.hls;
+      if (!streamActive) clearStream();
+      else if (mountedUrl !== streamUrl) mountStream();
+      const all = s.telemetry.ok && s.relay.ok && mediaReachable;
+      $('overallDot').classList.toggle('off', !all);
+      $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    } catch { $('updated').textContent = 'Dashboard API unavailable'; }
+  }
+  async function refreshServices() {
+    try { const r = await fetch('/api/services', { cache: 'no-store' }); const { services = {} } = await r.json(); for (const [name, state] of Object.entries(services)) { const card = document.querySelector(`[data-service="${name}"]`); const label = card?.querySelector('strong'); if (label) { label.textContent = state; label.className = state === 'running' ? 'ok' : state === 'missing' ? 'bad' : 'warn'; } } } catch {}
+  }
+  async function refreshEvents() {
+    try { const r = await fetch('/api/events', { cache: 'no-store' }); const { events } = await r.json(); $('eventCount').textContent = `${events.length} events`; $('events').innerHTML = events.length ? events.slice().reverse().map(e => `<div class="event"><span class="event-time">${new Date(e.ts).toLocaleTimeString()}</span><span class="event-kind">${e.kind}</span><span class="event-data">${escapeHtml(JSON.stringify(e.data || {}))}</span></div>`).join('') : '<div class="empty">No events yet. Start the voice agent to populate this timeline.</div>'; } catch {}
+  }
+  function escapeHtml(value) { return value.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  refreshStatus(); refreshServices(); refreshEvents(); setInterval(refreshStatus, 3000); setInterval(refreshServices, 3000); setInterval(refreshEvents, 1000);
+</script>
+</body>
+</html>

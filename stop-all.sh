@@ -43,6 +43,20 @@ else
 fi
 echo ""
 
+# Stop Voice Agent
+echo "Stopping Voice Agent..."
+if [ -f /tmp/voice_agent.pid ]; then
+    PID=$(cat /tmp/voice_agent.pid)
+    if ps -p "$PID" > /dev/null 2>&1; then
+        kill "$PID"
+        echo "✓ Voice Agent stopped (PID: $PID)"
+    fi
+    rm /tmp/voice_agent.pid
+else
+    pkill -f "python.*voice_agent/main.py" && echo "✓ Voice Agent stopped" || echo "  (not running)"
+fi
+echo ""
+
 # Stop FFplay
 echo "Stopping FFplay viewer..."
 if [ -f /tmp/ffplay.pid ]; then

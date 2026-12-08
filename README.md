@@ -90,7 +90,7 @@ Replace `SESSION_ID` with a UUID from the first response. The POST waits for And
 
 ### Monitor a live voice or camera stream
 
-Start the backend with `./start-all.sh`, connect the phone through ADB, then run:
+Start the backend and configured voice agent with `./start-all.sh`, connect the phone through ADB, then run:
 
 ```bash
 ./project_tools/live_stream_test.py
