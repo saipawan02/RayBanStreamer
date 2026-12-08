@@ -16,7 +16,7 @@ Companion to `SOW.md` sections 11 to 13 and all other TECH documents. Evidence t
 
 Order of execution follows `SOW.md` section 12: server without glasses, then app with mock device, then real glasses, then settings sweep, pause and drop tests, calibration, walking test, battery check.
 
-## 2. Synthetic tools (build these first, in `tools/`)
+## 2. Synthetic tools (build these first, in `project_tools/`)
 
 | Tool | Purpose | Spec |
 | --- | --- | --- |

@@ -407,7 +407,7 @@ I have attached a statement of work (SOW) for streaming Ray-Ban Meta glasses dat
 Deliver, in one repository:
 1. mediamtx/ : mediamtx.yml, a docker run script, and a ufw or firewall script that exposes ports 8890, 8554 and 8000 only on the tailscale0 interface.
 2. telemetry/ : a FastAPI WebSocket service for IMU batches and events, writing Parquet per session as in section 8, with /health, a load_session helper, systemd unit and Dockerfile.
-3. tools/ : a synthetic test publisher (ffmpeg script, section 7), a synthetic 60 Hz IMU test client, and estimate_offset(session_id) from section 10.
+3. project_tools/ : a synthetic test publisher (ffmpeg script, section 7), a synthetic 60 Hz IMU test client, and estimate_offset(session_id) from section 10.
 4. gpu/ : glasses_reader.py with the offline and live readers from section 9, and a demo script that saves one JPEG per second and prints decode fps.
 5. README.md for each folder and a top-level TESTLOG.md template.
 

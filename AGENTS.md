@@ -4,8 +4,8 @@
 
 - `android/app/src/main/kotlin/com/glassesstream/` contains the Kotlin app, including capture pipelines and media and telemetry uplinks. Android resources live in `android/app/src/main/res/`.
 - `server/telemetry/app/` receives IMU samples and events. `server/relay/` handles the FFmpeg media relay, and `server/mediamtx/` contains ingest and recording configuration. `start-all.sh` launches `server/relay/app_task8.py`.
-- `gpu/glasses_reader/` provides session readers, synchronization, and calibration. `tools/` contains synthetic publishers and capture checks. See `refdocs/TECH-01-architecture-and-contracts.md` for shared protocol contracts.
-- `voice_agent/` contains the voice runtime and tests. `voice_agent/skills/tonypi/` contains robot instructions, tools, and Watchtower Lite assets.
+- `gpu/glasses_reader/` provides session readers, synchronization, and calibration. `project_tools/` contains synthetic publishers and capture checks. See `refdocs/TECH-01-architecture-and-contracts.md` for shared protocol contracts.
+- `voice_agent/` contains the voice runtime and tests. All voice-agent skills belong under `voice_agent/skills/<skill_name>/`, with instructions in `skills.md`, implementation in `skill.py`, and actions in `tools.py`. Current skills include `tonypi/` and `cast_projector/`.
 
 ## Build and Development Commands
 
@@ -14,6 +14,8 @@
 - From each of `server/telemetry/` and `gpu/`, run `python -m pip install -e '.[dev]'` in a virtual environment, then `python -m pytest -q`.
 - Run `ruff check .` from each Python package directory to use its Ruff configuration.
 - From `voice_agent/`, install dependencies with `python -m pip install -r requirements.txt` and run `python -m unittest discover -s tests`.
+
+When adding or changing a voice-agent skill, update `voice_agent/skills/<skill_name>/` and register it in `voice_agent/main.py`. Do not create voice-agent skill packages under `project_tools/`; that directory is reserved for project utilities and test scripts.
 
 ## Coding Style
 

@@ -10,7 +10,7 @@ and `estimate_offset` can be checked against ground truth with no phone:
   audio clicks at (tap - audio_offset_s)                      -> true audio_to_video_s = audio_offset_s
   clock anchors are off by `anchor_error_s` from the truth (simulated Bluetooth delay)
 
-Usage:  python tools/fake_session.py --data-root /tmp/glasses [--segments 2] [--seconds 14]
+Usage:  python project_tools/fake_session.py --data-root /tmp/glasses [--segments 2] [--seconds 14]
 Requires: pip install av pyarrow numpy   (run from the repo root; it imports gpu/glasses_reader)
 """
 from __future__ import annotations

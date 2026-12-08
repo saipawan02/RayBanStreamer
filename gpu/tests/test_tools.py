@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .conftest import needs_av
 
-TOOLS = Path(__file__).resolve().parents[2] / "tools"
+TOOLS = Path(__file__).resolve().parents[2] / "project_tools"
 pytestmark = needs_av
 
 

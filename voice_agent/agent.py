@@ -190,6 +190,18 @@ class VoiceAgent:
         except (HTTPError, URLError, TimeoutError, ValueError) as error:
             print(f"Glasses feedback failed: {error}", flush=True)
 
+    def _skill_for_command(self, command: str):
+        """Select a registered skill from a direct phrase when no visual skill is active."""
+        if self.skill is not None and len(self.skills) == 1:
+            return self.skill
+        for skill in self.skills:
+            if command in skill.phrases:
+                return skill
+        for skill in self.skills:
+            if any(phrase in command for phrase in skill.phrases if len(phrase) > 5):
+                return skill
+        return self.skill
+
     def handle_transcript(self, transcript: str) -> str | None:
         """Run at most one tool for a final transcription; partials never reach here."""
         self._refresh_session()
@@ -228,7 +240,17 @@ class VoiceAgent:
         try:
             connected = next((skill for skill in self.skills if skill.connected), None)
             local = (connected or self.skill).local_choice(command) if (connected or self.skill) else None
-            if local and local[0] in {"connect_tonypi", "disconnect_tonypi"}:
+            direct_skill = next(
+                (
+                    skill for skill in self.skills
+                    if skill.identifier == "cast_projector" and skill.local_choice(command)
+                ),
+                None,
+            )
+            if direct_skill:
+                self.skill = direct_skill
+                message = direct_skill.execute(*direct_skill.local_choice(command))
+            elif local and local[0] in {"connect_tonypi", "disconnect_tonypi"}:
                 message = (connected or self.skill).execute(*local)
             elif local and local[0] == "robot_action" and local[1] == {"action": "stand"}:
                 message = connected.execute(*local) if connected else "No robot is connected."

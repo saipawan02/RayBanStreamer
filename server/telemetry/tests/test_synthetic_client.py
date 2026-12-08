@@ -1,4 +1,4 @@
-"""End to end: the real tools/synthetic_imu_client.py against a live receiver (TECH-04 section 11)."""
+"""End to end: the real project_tools/synthetic_imu_client.py against a live receiver (TECH-04 section 11)."""
 from __future__ import annotations
 
 import subprocess
@@ -9,7 +9,7 @@ from app.loader import load_session
 
 from .conftest import TOKEN, start_server, stop_server, wait_for
 
-CLIENT = Path(__file__).resolve().parents[3] / "tools" / "synthetic_imu_client.py"
+CLIENT = Path(__file__).resolve().parents[3] / "project_tools" / "synthetic_imu_client.py"
 SID = "11111111-2222-4333-8444-555555555555"
 
 

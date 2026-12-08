@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-page health report for a session (TECH-06 sections 2 and 3).
 
-  python tools/check_session.py <session_id> [--data-root /srv/glasses] [--json]
+  python project_tools/check_session.py <session_id> [--data-root /srv/glasses] [--json]
 
 Exit code 1 if an acceptance threshold fails:
   - video, audio or IMU missing
@@ -105,7 +105,7 @@ def build_report(session_id: str, data_root: str) -> dict:
     cal = s.meta.get("calibration") or {}
     spread = cal.get("spread_ms")
     if spread is None:
-        warnings.append("not calibrated: run tools/estimate_offset.py --write after a tap test")
+        warnings.append("not calibrated: run project_tools/estimate_offset.py --write after a tap test")
     elif spread >= SPREAD_LIMIT_MS:
         failures.append(f"calibration spread {spread:.1f} ms is not under {SPREAD_LIMIT_MS:.0f} ms")
     if counts.get("seq_gaps"):

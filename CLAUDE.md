@@ -4,7 +4,7 @@ Personal, non-production project. An **Android** app streams camera video, in-st
 
 ## Current state
 
-Docs live in `refdocs/` (move `DECISIONS.md` and `TESTLOG.md` to the repo root if you prefer; update the layout below if so). Built so far: `server/mediamtx/` (config only, **not run**), `server/telemetry/` (35 passing tests), `gpu/glasses_reader/` (26 passing tests on CPU with PyAV), and `tools/` (`synthetic_imu_client.py`, `synthetic_publisher.sh`, `fake_session.py`, `estimate_offset.py`, `check_session.py`). Written but **never run**: the `ffmpeg` backend, `iter_live` (GStreamer) and any NVDEC/CUDA path. Not built: `/pcm` endpoint, PyNvVideoCodec backend, the alignment plot, `android/`. Spikes S1 to S6 are open. The authoring machine cannot run the phone, glasses, MediaMTX or GPU parts: write code there, and give the user the commands to run on the real machines.
+Docs live in `refdocs/` (move `DECISIONS.md` and `TESTLOG.md` to the repo root if you prefer; update the layout below if so). Built so far: `server/mediamtx/` (config only, **not run**), `server/telemetry/` (35 passing tests), `gpu/glasses_reader/` (26 passing tests on CPU with PyAV), and `project_tools/` (`synthetic_imu_client.py`, `synthetic_publisher.sh`, `fake_session.py`, `estimate_offset.py`, `check_session.py`). Written but **never run**: the `ffmpeg` backend, `iter_live` (GStreamer) and any NVDEC/CUDA path. Not built: `/pcm` endpoint, PyNvVideoCodec backend, the alignment plot, `android/`. Spikes S1 to S6 are open. The authoring machine cannot run the phone, glasses, MediaMTX or GPU parts: write code there, and give the user the commands to run on the real machines.
 
 ## Read these documents (on demand; do not load them all at once)
 
@@ -15,7 +15,7 @@ Docs live in `refdocs/` (move `DECISIONS.md` and `TESTLOG.md` to the repo root i
 | `refdocs/TECH-02-android-app.md` | Working in `android/` |
 | `refdocs/TECH-03-server-ingest.md` | Working on Tailscale, MediaMTX, firewall, recording, retention |
 | `refdocs/TECH-04-telemetry-receiver.md` | Working in `server/telemetry/` |
-| `refdocs/TECH-05-gpu-readers-and-sync.md` | Working in `gpu/` or `tools/estimate_offset.py`, or anything about timestamps and alignment |
+| `refdocs/TECH-05-gpu-readers-and-sync.md` | Working in `gpu/` or `project_tools/estimate_offset.py`, or anything about timestamps and alignment |
 | `refdocs/TECH-06-testing-and-operations.md` | Writing tests, running the soak test, writing `TESTLOG.md`, debugging end to end |
 
 ## Precedence and evidence
@@ -58,7 +58,7 @@ server/mediamtx/    docker-compose.yml, mediamtx.yml                 -> TECH-03
 server/telemetry/   FastAPI service, tests, systemd unit            -> TECH-04
 server/relay/       Plan B only (TECH-01 section 7); do not build unless spike S4 fails
 gpu/                glasses_reader package                           -> TECH-05
-tools/              synthetic publisher/IMU client, estimate_offset, check_session, fake_session  -> TECH-06
+project_tools/      synthetic publisher/IMU client, estimate_offset, check_session, fake_session  -> TECH-06
 tests/              pytest for server and gpu
 ```
 
@@ -71,13 +71,13 @@ uvicorn app.main:app --host "$TELEMETRY_BIND" --port 8000 --ws-max-size 1048576 
 cd server/telemetry && pip install -e '.[dev]' && pytest -q                         # telemetry tests (~20 s, starts real uvicorn servers)
 pytest -q tests/test_protocol.py::test_duplicates_ignored                            # one test, from server/telemetry
 cd gpu && pip install -e '.[dev]' && pytest -q                                       # reader + tool tests (~10 s; needs PyAV; torch only for iter_frames)
-python tools/fake_session.py --data-root /tmp/g [--segments 2]                       # synthetic session with known tap offsets
-python tools/check_session.py <session_id> --data-root /tmp/g                       # health report; exit 1 on failed thresholds
-python tools/estimate_offset.py <session_id> --data-root /tmp/g --write             # tap-test calibration into session.json
-ruff check server gpu tools                                                          # lint
-tools/synthetic_publisher.sh <server-tailscale-ip> <passphrase>
-python tools/synthetic_imu_client.py --host <ip> --token <token> --rate 60 --seconds 300
-python tools/check_session.py <session_id>
+python project_tools/fake_session.py --data-root /tmp/g [--segments 2]              # synthetic session with known tap offsets
+python project_tools/check_session.py <session_id> --data-root /tmp/g               # health report; exit 1 on failed thresholds
+python project_tools/estimate_offset.py <session_id> --data-root /tmp/g --write     # tap-test calibration into session.json
+ruff check server gpu project_tools                                                  # lint
+project_tools/synthetic_publisher.sh <server-tailscale-ip> <passphrase>
+python project_tools/synthetic_imu_client.py --host <ip> --token <token> --rate 60 --seconds 300
+python project_tools/check_session.py <session_id>
 # android
 cd android && ./gradlew assembleDebug testDebugUnitTest && ./gradlew installDebug
 ```

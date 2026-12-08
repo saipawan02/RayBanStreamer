@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tap-test calibration for a session (TECH-05 section 6).
 
-  python tools/estimate_offset.py <session_id> [--data-root /srv/glasses] [--backend auto] [--write]
+  python project_tools/estimate_offset.py <session_id> [--data-root /srv/glasses] [--backend auto] [--write]
 
 Finds the three taps in the IMU, audio and video, prints the offsets to ADD to each stream's time
 to land on the video timeline, and with --write stores them in session.json -> calibration

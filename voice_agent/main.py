@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
+from skills.cast_projector.skill import CastProjectorSkill
 from skills.tonypi.skill import TonyPiSkill
 from vision import FrameCache
 
@@ -12,6 +13,11 @@ from vision import FrameCache
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-host", default="192.168.1.9")
+    parser.add_argument(
+        "--projector-sink-name",
+        default=os.environ.get("CAST_SINK_NAME", "DBOD02"),
+        help="Google Cast receiver name (default: DBOD02)",
+    )
     parser.add_argument(
         "--model", default=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     )
@@ -31,11 +37,14 @@ def main() -> int:
     parser.add_argument("--image", type=Path, help="JPEG frame for testing visual commands")
     args = parser.parse_args()
     load_local_env()
-    skill = None
+    skills = []
     frame_cache = None
     try:
         router = GeminiRouter(os.environ.get("GEMINI_API_KEY", ""), args.model)
-        skill = TonyPiSkill(args.robot_host, dry_run=args.dry_run)
+        skills = [
+            TonyPiSkill(args.robot_host, dry_run=args.dry_run),
+            CastProjectorSkill(sink_name=args.projector_sink_name),
+        ]
         frame_capture = (lambda session_id: args.image.read_bytes()) if args.image else None
         if not args.text and not args.image:
             frame_cache = FrameCache()
@@ -43,7 +52,7 @@ def main() -> int:
         options = {"feedback": not args.no_feedback}
         if frame_capture:
             options["frame_capture"] = frame_capture
-        agent = VoiceAgent(router, [skill], **options)
+        agent = VoiceAgent(router, skills, **options)
         if args.text:
             for text in args.text:
                 agent.handle_transcript(text)
@@ -57,7 +66,7 @@ def main() -> int:
     finally:
         if frame_cache is not None:
             frame_cache.close()
-        if skill is not None:
+        for skill in skills:
             skill.reset()
     return 0
 

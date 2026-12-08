@@ -4,7 +4,7 @@
 Sends session_started, settings_applied, 100 ms IMU batches, session_stopped over
 ws://<host>:<port>/ingest/<session_id>. Honours hello.next_seq (resends unacked messages) and ack.
 
-  python tools/synthetic_imu_client.py --host 100.x.y.z --token $TOKEN --rate 60 --seconds 300
+  python project_tools/synthetic_imu_client.py --host 100.x.y.z --token $TOKEN --rate 60 --seconds 300
   ... --drop-at 120      close the socket at second 120 and reconnect
   ... --kill-note        print the last seq sent every second (to compare after a server kill -9)
 

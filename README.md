@@ -93,7 +93,7 @@ Replace `SESSION_ID` with a UUID from the first response. The POST waits for And
 Start the backend with `./start-all.sh`, connect the phone through ADB, then run:
 
 ```bash
-./tools/live_stream_test.py
+./project_tools/live_stream_test.py
 ```
 
 In the app, tap **Voice → Listen** and start a voice or camera stream. The script waits for the MediaMTX `glasses` path, inspects its audio and video tracks, and launches `ffplay -rtsp_transport tcp rtsp://localhost:8554/glasses` for camera streams or the same command with `-nodisp` for audio-only streams. It sends one random backend speech sentence per stream, prints microphone transcriptions from `GlassesTranscript` logcat entries, and saves phone, relay, telemetry, MediaMTX, and ffplay logs under `data/live-tests/`. Press Ctrl-C to stop the monitor. Speech recognition may omit playback from the glasses because of echo cancellation; speak a separate test phrase to verify the transcript path.
@@ -244,7 +244,7 @@ Before using real glasses, verify the pipeline works:
 
 ```bash
 # Synthetic video stream (test pattern)
-./tools/synthetic_publisher.sh localhost test-passphrase-change-in-production
+./project_tools/synthetic_publisher.sh localhost test-passphrase-change-in-production
 
 # View in VLC
 vlc rtsp://localhost:8554/glasses
@@ -256,7 +256,7 @@ You should see animated color bars with a 440Hz tone.
 
 ```bash
 # Generate synthetic IMU data
-python tools/synthetic_imu_client.py --host localhost --token test-token-change-me-in-production --rate 60 --seconds 60
+python project_tools/synthetic_imu_client.py --host localhost --token test-token-change-me-in-production --rate 60 --seconds 60
 
 # Check data was written
 ls -lah ./data/data/
@@ -346,7 +346,7 @@ Format: fMP4 (fragmented MP4), 1-second fragments
 
 4. **Try test stream first**:
    ```bash
-   ./tools/synthetic_publisher.sh localhost test-passphrase
+   ./project_tools/synthetic_publisher.sh localhost test-passphrase
    ```
 
 ### No IMU Data

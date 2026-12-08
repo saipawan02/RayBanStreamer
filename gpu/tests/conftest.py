@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-TOOLS = Path(__file__).resolve().parents[2] / "tools"
+TOOLS = Path(__file__).resolve().parents[2] / "project_tools"
 sys.path.insert(0, str(TOOLS))
 
 HAS_AV = importlib.util.find_spec("av") is not None

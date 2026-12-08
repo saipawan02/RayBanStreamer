@@ -2,7 +2,7 @@
 
 The laptop agent decodes the audio track from either glasses voice or camera streaming over `rtsp://localhost:8554/glasses`, transcribes it with the local Vosk model, asks Gemini to identify the robot and choose an action in one request, and speaks the result through the glasses. Every command must begin with **Hey Glasses**. The robot connection stays open across glasses stream restarts until you disconnect or stop the agent.
 
-The voice runtime lives in `agent.py`. `main.py` registers the TonyPi skill from `skills/tonypi/`. That folder contains operating instructions in `skills.md`, robot actions in `tools.py`, and robot setup material. The agent reads the skill instructions when routing each command.
+The voice runtime lives in `agent.py`. `main.py` registers the TonyPi skill from `skills/tonypi/` and the Google Cast projector skill from `skills/cast_projector/`. Each skill contains operating instructions in `skills.md`, registration and routing in `skill.py`, and executable actions in `tools.py`; the agent reads the selected skill instructions when routing each command. New voice-agent skills must be created under `voice_agent/skills/<skill_name>/`, not under the repository's top-level `project_tools/` directory.
 
 With the camera and voice stream active, point at TonyPi and say **"Hey Glasses, what is this?"** The agent takes a recent frame, asks Gemini to identify the robot and answer, then connects TonyPi. A first **"Hey Glasses, wave"** also identifies and connects before acting. Later commands use the retained connection without another image request. If the image is unclear, the agent says it is unsure and sends no action. A background reader holds only the newest camera frame in memory; an old frame or a frame from another session is rejected.
 
@@ -24,6 +24,8 @@ voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.9
 ```
 
 Say **“Hey Glasses, wave”** or **“Hey Glasses, turn left.”** Gemini selects the action using the current camera frame when no robot is connected, and the TonyPi tool connects automatically. Once connected, actions reuse that connection. You can still say **“Hey Glasses, connect TonyPi”** explicitly. Say **“Hey Glasses, stop”** to issue `stand`, or **“Hey Glasses, disconnect TonyPi”** to close the connection. After disconnect, the next unnamed action needs a current camera frame again.
+
+To project the built-in slide, say **“Hey Glasses, project sample”** or **“Hey Glasses, show welcome slide.”** Say **“Hey Glasses, stop projector”** to end the cast. The projector skill starts `project_tools/cast-projector.ps1` in a dedicated Chrome process and uses the receiver name `DBOD02` by default. Override it with `--projector-sink-name DBOX02` or `CAST_SINK_NAME=DBOX02`.
 
 ## Test without moving TonyPi
 

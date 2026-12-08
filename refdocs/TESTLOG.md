@@ -40,14 +40,14 @@ One entry per test run, newest first. Template and the acceptance matrix are in 
 
 ## 2026-11-24 16:05  GPU readers, tools, CPU only (no GPU, no ffmpeg, no GStreamer, no phone)
 - Tester: Claude Code (authoring machine)
-- Glasses firmware / phone model + OS / app version / SDK version: n/a (synthetic data from tools/fake_session.py)
+- Glasses firmware / phone model + OS / app version / SDK version: n/a (synthetic data from project_tools/fake_session.py)
 - Server commit / MediaMTX version: no git history / not run
 - Settings: fake session 128x224, 24 fps HEVC + AAC mono 48 kHz, IMU 60 Hz, 1 or 2 segments (4 s gap)
 - Test: TECH-05 section 10 rows 1 (partly), 3, 4 (numbers only, no plot), 5 not run; TECH-06 section 2 tools
 - Result: PARTIAL
 - Numbers: 26 pytest tests pass, 1 skipped (ffmpeg vs PyAV comparison). Frames: strictly increasing pts_s, gap of 4.0 s marked at the segment boundary. Audio duration within 0.5 s of video. Tap test: imu_to_video 138 ms (truth 120), audio_to_video -28.6 ms (truth -30), spread 16.7 ms.
 - Session ID(s): generated per test run (fake)
-- Notes / follow-ups: NOT run: any GPU decode (NVDEC), `iter_live`, ffmpeg backend comparison, 10-minute offline and live runs, memory flatness, nvidia-smi decoder check, alignment.png, anything with real glasses data. Run on the GPU server: `cd gpu && pip install -e '.[dev]' && pytest -q`, then `python tools/fake_session.py --data-root /tmp/g` and `python tools/check_session.py <id> --data-root /tmp/g`.
+- Notes / follow-ups: NOT run: any GPU decode (NVDEC), `iter_live`, ffmpeg backend comparison, 10-minute offline and live runs, memory flatness, nvidia-smi decoder check, alignment.png, anything with real glasses data. Run on the GPU server: `cd gpu && pip install -e '.[dev]' && pytest -q`, then `python project_tools/fake_session.py --data-root /tmp/g` and `python project_tools/check_session.py <id> --data-root /tmp/g`.
 
 ## 2026-11-24 15:55  Telemetry receiver, unit and local end-to-end (no server hardware, no phone)
 - Tester: Claude Code (authoring machine)

@@ -22,7 +22,7 @@ server/telemetry/
     loader.py        # load_session(), find_segments()
   tests/             # pytest
   Dockerfile  glasses-telemetry.service
-tools/synthetic_imu_client.py
+project_tools/synthetic_imu_client.py
 ```
 
 ## 2. Endpoints
@@ -237,7 +237,7 @@ Unit and API tests (pytest):
 - Recovery: create a session, stop the app object without a clean close, start a new app object, reconnect, and check `next_seq` equals the stored max plus one.
 - Loader: returns sorted frames; works with parts only and after compaction.
 
-Synthetic client (`tools/synthetic_imu_client.py`): arguments `--host`, `--token`, `--rate 60`, `--seconds 300`, `--session-id`, `--drop-at N` (close the socket at second N and reconnect), `--kill-note` (print the final `seq` sent so a crash test can compare). It generates plausible samples (gravity on one axis plus small noise), strictly increasing `timestamp_ns` at the nominal interval, batches every 100 ms, sends events (`session_started`, `settings_applied`, `session_stopped`), honours `hello.next_seq` and `ack`.
+Synthetic client (`project_tools/synthetic_imu_client.py`): arguments `--host`, `--token`, `--rate 60`, `--seconds 300`, `--session-id`, `--drop-at N` (close the socket at second N and reconnect), `--kill-note` (print the final `seq` sent so a crash test can compare). It generates plausible samples (gravity on one axis plus small noise), strictly increasing `timestamp_ns` at the nominal interval, batches every 100 ms, sends events (`session_started`, `settings_applied`, `session_stopped`), honours `hello.next_seq` and `ack`.
 
 Acceptance tests (SOW section 11, row 4):
 

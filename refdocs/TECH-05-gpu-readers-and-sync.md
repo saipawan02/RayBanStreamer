@@ -127,7 +127,7 @@ For each stream compute a 1-D "activity" signal, find peaks, pick the three taps
 | Video | mean absolute difference between consecutive frames after grayscale and downsample to 64x112 | Same rule |
 
 ```python
-# tools/estimate_offset.py (sketch)
+# project_tools/estimate_offset.py (sketch)
 import numpy as np
 from scipy.signal import find_peaks
 

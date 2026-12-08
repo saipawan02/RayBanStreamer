@@ -39,7 +39,7 @@ Never invent SDK class or method names. If a name is not in this document, read 
 | MediaMTX (`server/mediamtx/`) | GPU server | SRT ingest, recording raw video+audio, RTSP re-serve | Transcode recordings |
 | Telemetry receiver (`server/telemetry/`) | GPU server | IMU and event storage, session registry, optional raw PCM | Rewrite or smooth sensor values |
 | GPU readers (`gpu/`) | GPU server | Decode to GPU memory, align streams, expose a clean Python API | Contain analytics models |
-| Tools (`tools/`) | Any tailnet machine | Synthetic publishers, calibration, offset estimation | Ship in production paths |
+| Tools (`project_tools/`) | Any tailnet machine | Synthetic publishers, calibration, offset estimation | Ship in production paths |
 
 ## 3. Network, ports and security
 
@@ -264,7 +264,7 @@ SOW.md  TECH-01 ... TECH-06  (this document set, at the repo root)
 android/        # Gradle project, module :app
 server/mediamtx/   server/telemetry/   server/relay/ (Plan B only)
 gpu/            # glasses_reader package
-tools/          # synthetic publishers, calibration, offset estimation
+project_tools/  # synthetic publishers, calibration, offset estimation
 tests/          # pytest for server and gpu; Android tests live in android/
 TESTLOG.md      # one entry per test run (template in TECH-06)
 DECISIONS.md   # dated decisions that depart from or refine these documents
