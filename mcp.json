@@ -1,0 +1,32 @@
+{
+  "servers": {
+    "tonypi": {
+      "type": "stdio",
+      "command": "${workspaceFolder}\\voice_agent\\.venv\\Scripts\\python.exe",
+      "args": ["${workspaceFolder}\\tonypi_mcp.py"],
+      "env": {
+        "TONYPI_IP": "192.168.1.7",
+        "TONYPI_HH_PORT": "8084",
+        "TONYPI_ACTION_PORT": "8082"
+      }
+    }
+  }
+}
+
+// {
+//   "servers": {
+//     "tonypi": {
+//       "type": "stdio",
+//       "command": "ssh",
+//       "args": [
+//         "-T",
+//         "-o",
+//         "BatchMode=yes",
+//         "-o",
+//         "ConnectTimeout=8",
+//         "pi@192.168.1.7",
+//         "cd /home/pi/wtlite && TONYPI_IP=127.0.0.1 TONYPI_HH_PORT=8084 TONYPI_ACTION_PORT=8082 .venv-mcp/bin/python tonypi_mcp.py"
+//       ]
+//     }
+//   }
+// }

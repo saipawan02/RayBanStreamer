@@ -46,6 +46,50 @@ powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -Url
 powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -FilePath .\slides\demo.pdf
 ```
 
+## TonyPi head and gripper controls
+
+The agent launches the repository's `tonypi_mcp.py` locally on the first upper-body
+request. It uses the agent's virtual environment and the same `TONYPI_HOST` as
+the camera and body controls. The robot's head and hand service must already
+be running on port `8084` (override with `TONYPI_HH_PORT`).
+
+Say **“Hey Glasses, check TonyPi head status”** to check the service. After connecting
+to TonyPi, try **“Hey Glasses, turn TonyPi's head left, then cast its camera.”**
+The voice tools offer small directional head steps, head centering, and opening or
+closing one gripper. The existing priority stop still sends `stand` to the body.
+It cannot undo a head or gripper command that the service has already accepted.
+
+Set `TONYPI_MCP_ENABLED=0` to hide these tools. With `--dry-run` the agent simulates
+their results without starting the MCP subprocess. The root `mcp.json` is a separate
+editor configuration with its own address.
+
+## Approach a visual target
+
+TonyPi uses the same tools and controller for different targets. The built-in
+detector supports round and rectangular silhouettes in red, orange, yellow,
+green, or blue. Try **“Hey Glasses, find the red ball”** or **“Hey Glasses, find
+the blue rectangular marker.”** Finding a target only reads TonyPi's camera.
+
+To register recognizable targets, set `TONYPI_TARGETS` in `voice_agent/.env` and
+restart the agent. A profile can be used for finding even before it is calibrated:
+
+```dotenv
+TONYPI_TARGETS={"red ball":{"color":"red","shape":"round"},"blue marker":{"color":"blue","shape":"rectangular"}}
+```
+
+To enable approach, center TonyPi's head, place the same object directly ahead
+at the desired stopping gap, then ask the agent to find it. Add the reported
+width as `stop_width_px` (24–160) to that profile and restart the agent.
+An existing `TONYPI_BALL_STOP_WIDTH_PX` calibration still works for its original
+ball color. Other targets have their own calibration.
+
+Connect to TonyPi and say **“Hey Glasses, have TonyPi stand next to the blue
+marker.”** The robot stops facing the target at the calibrated gap. It stops
+early if it loses the target, gets repeated frames, makes no visual progress,
+or reaches the movement limit. **“Hey Glasses, stop”** cancels the approach.
+Use a clear floor and the same object used for calibration. The controller
+measures apparent size, so it has no general object recognition or obstacle avoidance.
+
 ## Add a skill
 
 Create `skills/<name>/skill.py` with `create_skill(settings, *, dry_run)`. Return an object

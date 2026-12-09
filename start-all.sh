@@ -176,7 +176,7 @@ if [ ! -d ".venv" ]; then
     echo "Creating voice-agent virtual environment..."
     python3 -m venv .venv
 fi
-if ! .venv/bin/python -c 'import vosk, paramiko, jsonschema, langgraph.graph' >/dev/null 2>&1; then
+if ! .venv/bin/python -c 'import cv2, vosk, paramiko, jsonschema, langgraph.graph, mcp.server.fastmcp' >/dev/null 2>&1; then
     .venv/bin/python -m pip install -q -r requirements.txt
 fi
 

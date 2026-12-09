@@ -118,11 +118,14 @@ class TonyPiTools:
             if response.status >= 400:
                 raise OSError(f"TonyPi returned HTTP {response.status}")
 
-    def robot_action(self, action: str, *, cancel: Event | None = None) -> str:
+    def robot_action(
+        self, action: str, *, cancel: Event | None = None, pulse_seconds: float | None = None,
+    ) -> str:
         if not self.connected:
             return ToolFailure("No robot is connected. Please connect to TonyPi first.")
         if not isinstance(action, str) or action not in ACTION_NAMES:
             return ToolFailure("That TonyPi action is not available.")
+        pulse = self.pulse_seconds if pulse_seconds is None else min(pulse_seconds, self.pulse_seconds)
         attempted = False
         try:
             try:
@@ -133,9 +136,9 @@ class TonyPiTools:
                     self._send_action(action)
                 if action in MOVING:
                     if cancel is None:
-                        time.sleep(self.pulse_seconds)
+                        time.sleep(pulse)
                     else:
-                        cancel.wait(self.pulse_seconds)
+                        cancel.wait(pulse)
             finally:
                 if attempted and action in MOVING:
                     with self._action_lock:
