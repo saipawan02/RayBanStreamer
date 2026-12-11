@@ -67,14 +67,9 @@ TOOLS = [
 
 class CastProjectorSkill:
     identifier = "cast_projector"
-    local_tools = frozenset({"start_cast_projector", "stop_cast_projector", "cast_projector_status"})
     visual_description = "A Dangbei DBOX02 projector or a projected Makers Lab welcome slide."
 
-    def __init__(
-        self, *, sink_name: str = "DBOD02", tonypi_host: str = "192.168.1.9",
-        dry_run: bool = False,
-    ):
-        self.tonypi_stream_url = f"http://{tonypi_host}:8081/stream"
+    def __init__(self, *, sink_name: str = "DBOD02", dry_run: bool = False):
         self.tools = CastProjectorTools(sink_name=sink_name, dry_run=dry_run)
         self.phrases = PHRASES
         self.tool_schemas = TOOLS
@@ -121,37 +116,6 @@ class CastProjectorSkill:
     def reset(self) -> None:
         self.tools.stop_cast_projector()
 
-    def local_choice(self, command: str):
-        for resource in self.stream_resources:
-            for alias in resource["aliases"]:
-                name = re.escape(alias)
-                source = rf"(?:{name}(?: s)?(?: (?:stream|camera|video))?|(?:stream|camera|video) from {name})"
-                if re.fullmatch(rf"(?:cast|project|show) (?:the )?{source}", command):
-                    return "start_cast_projector", {"source": resource["url"]}
-        if command in (
-            "project sample", "cast sample", "show welcome slide",
-            "project welcome slide", "start projector",
-            "start the projector", "start casting", "cast something",
-        ):
-            return "start_cast_projector", {"source": "sample"}
-        if command in ("cast glasses stream", "cast camera stream", "cast dashboard"):
-            return "start_cast_projector", {"source": "http://localhost:8090"}
-        if command in (
-            "cast live stream", "show live stream", "project live stream",
-            "cast tonypi stream", "project tonypi stream",
-        ):
-            return "start_cast_projector", {"source": self.tonypi_stream_url}
-        for prefix in ("project ", "cast ", "show "):
-            if command.startswith(prefix) and len(command) > len(prefix):
-                source = command[len(prefix):].strip()
-                if source.startswith(("http://", "https://")) or Path(source).is_file():
-                    return "start_cast_projector", {"source": source}
-        if command in ("stop projection", "stop projector", "stop the projector", "stop casting"):
-            return "stop_cast_projector", {}
-        if command == "projector status":
-            return "cast_projector_status", {}
-        return None
-
     def start(self) -> str:
         return self.execute("start_cast_projector", {"source": "sample"})
 
@@ -194,6 +158,5 @@ class CastProjectorSkill:
 def create_skill(settings: dict[str, str], *, dry_run: bool) -> CastProjectorSkill:
     return CastProjectorSkill(
         sink_name=settings.get("CAST_SINK_NAME", "DBOD02"),
-        tonypi_host=settings.get("TONYPI_HOST", "192.168.1.9"),
         dry_run=dry_run,
     )

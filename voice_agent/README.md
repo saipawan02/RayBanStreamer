@@ -1,11 +1,17 @@
 # Voice Agent
 
-The laptop agent decodes the glasses audio track over `rtsp://localhost:8554/glasses`, transcribes it with Vosk, and speaks results through the glasses. Every command must begin with **Hey Glasses**. The robot connection stays open across glasses stream restarts until you disconnect or stop the agent.
+The laptop agent decodes the glasses audio track over `rtsp://localhost:8554/glasses`, transcribes it with Vosk, and speaks results through the glasses. Spoken commands begin with **Hey Glasses**. The robot connection stays open across glasses stream restarts until you disconnect or stop the agent.
+
+In the Control Room, type a command in **Agent activity** and select **Send**. Typed
+commands use the same Gemini workflow and display replies in the page and activity
+timeline. They work without glasses audio. The dashboard forwards requests to the
+agent's loopback listener on port 8093.
 
 The voice runtime lives in `agent.py`. At startup, `main.py` discovers packages under `voice_agent/skills/` and gives Gemini their function declarations and operating instructions. Each package contains instructions in `skills.md`, registration in `skill.py`, and device actions in `tools.py`.
 
-`workflow.py` runs one shared LangGraph for all skills. Gemini picks one tool at a time
-and receives its result before deciding to continue or reply. A run allows six tool calls
+`workflow.py` runs one shared LangGraph for all skills. Gemini selects the tool calls
+for normal spoken requests. LangGraph executes the calls in order and gives Gemini their
+results before it selects more actions or replies. A run allows six tool calls
 and checks a 90-second deadline between steps. An in-flight device call is bounded by its
 own timeout. The Control Room shows workflow start, tool steps, and completion. Run state
 stays in memory. Temporary model failures get one retry at the current decision. A completed
@@ -46,49 +52,69 @@ powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -Url
 powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -FilePath .\slides\demo.pdf
 ```
 
-## TonyPi head and gripper controls
+## TonyPi head, arm, and gripper controls
 
 The agent launches the repository's `tonypi_mcp.py` locally on the first upper-body
 request. It uses the agent's virtual environment and the same `TONYPI_HOST` as
-the camera and body controls. The robot's head and hand service must already
-be running on port `8084` (override with `TONYPI_HH_PORT`).
+the camera and body controls. For the combined `hand_head_server.py` service, set
+`TONYPI_HH_PORT=8084` and `TONYPI_HEAD_PORT=8084`. To use the separate
+`head_server.py`, set `TONYPI_HEAD_PORT=8083` while keeping the gripper port
+on the combined service. Head status comes from the selected head endpoint.
+The combined endpoint also reports hand status.
 
-Say **“Hey Glasses, check TonyPi head status”** to check the service. After connecting
-to TonyPi, try **“Hey Glasses, turn TonyPi's head left, then cast its camera.”**
+`tonypi_set_head` sends absolute pan and tilt values between 1000 and 2000.
+The agent selects both values for directional head requests; neutral is 1500
+on each axis. Restart the agent after changing the head endpoint port.
+
+After connecting to TonyPi, try **“Hey Glasses, turn TonyPi's head left, then cast its camera.”**
 The voice tools offer small directional head steps, head centering, and opening or
-closing one gripper. The existing priority stop still sends `stand` to the body.
-It cannot undo a head or gripper command that the service has already accepted.
+closing one gripper. Try “Hey Glasses, move both TonyPi arms forward” to use the
+calibrated shoulder targets. Say “Hey Glasses, move the right arm out to the side”
+to move one arm. The MCP server also accepts an explicitly named joint and pulse.
+The priority stop sends `stand` to the body. An upper-body command already accepted
+by the robot's service may still finish.
 
 Set `TONYPI_MCP_ENABLED=0` to hide these tools. With `--dry-run` the agent simulates
 their results without starting the MCP subprocess. The root `mcp.json` is a separate
 editor configuration with its own address.
 
+## Look around with TonyPi
+
+For "TonyPi, look around," the agent calls `tonypi_scan_surroundings`. It moves
+TonyPi's head through left, right, up, down, and center absolute positions and
+returns a fresh camera frame from each. The agent describes the labeled views;
+the head scan cannot see behind the robot.
+
 ## Approach a visual target
 
-TonyPi uses the same tools and controller for different targets. The built-in
-detector supports round and rectangular silhouettes in red, orange, yellow,
-green, or blue. Try **“Hey Glasses, find the red ball”** or **“Hey Glasses, find
-the blue rectangular marker.”** Finding a target only reads TonyPi's camera.
+For an object such as a chair or red ball, Gemini first reads a fresh TonyPi
+camera frame with `capture_tonipy_stream`. It can then choose one short
+`tonypi_visual_step` to turn or step forward. Each step returns another camera
+frame, which Gemini inspects before choosing a further movement. There is no
+fixed action count; the workflow runs within a time budget and stops if the camera
+cannot return a new frame. After moving, Gemini must call `tonypi_finish_approach`
+before reporting arrival. The tool accepts a `very_close` target only when its
+reported bounds fill much of the lower camera view; `blocked`, `lost`, and
+`uncertain` stop without an arrival claim. This is a visual approach, not a measured claim that TonyPi reached
+an exact gap. **"Hey Glasses, stop"** cancels the workflow.
 
-To register recognizable targets, set `TONYPI_TARGETS` in `voice_agent/.env` and
-restart the agent. A profile can be used for finding even before it is calibrated:
+For color and shape measurements, `tonypi_find_target` supports round and
+rectangular silhouettes in red, orange, yellow, green, or blue. Finding a target
+only reads TonyPi's camera.
+
+To register recognizable targets for color and shape measurements, set
+`TONYPI_TARGETS` in `voice_agent/.env` and restart the agent:
 
 ```dotenv
 TONYPI_TARGETS={"red ball":{"color":"red","shape":"round"},"blue marker":{"color":"blue","shape":"rectangular"}}
 ```
 
-To enable approach, center TonyPi's head, place the same object directly ahead
-at the desired stopping gap, then ask the agent to find it. Add the reported
-width as `stop_width_px` (24–160) to that profile and restart the agent.
-An existing `TONYPI_BALL_STOP_WIDTH_PX` calibration still works for its original
-ball color. Other targets have their own calibration.
-
-Connect to TonyPi and say **“Hey Glasses, have TonyPi stand next to the blue
-marker.”** The robot stops facing the target at the calibrated gap. It stops
-early if it loses the target, gets repeated frames, makes no visual progress,
-or reaches the movement limit. **“Hey Glasses, stop”** cancels the approach.
-Use a clear floor and the same object used for calibration. The controller
-measures apparent size, so it has no general object recognition or obstacle avoidance.
+For an optional exact gap with the older contour controller, center TonyPi's
+head, place the object at the desired stopping distance, and use
+`tonypi_calibrate_target` to measure its width. A persistent width can be set as
+`stop_width_px` (24-160) in the profile. The visual step flow above does not
+require this calibration. It relies on the model's interpretation of images, so
+keep the path clear and stop if the object's position or the route is uncertain.
 
 ## Add a skill
 

@@ -4,3 +4,4 @@ langgraph>=1.2,<2
 jsonschema>=4,<5
 mcp>=1.20,<2
 opencv-python-headless>=4.10,<5
+imageio-ffmpeg>=0.6,<1

@@ -19,6 +19,8 @@ EVENTS_PATH = ROOT / "data" / "voice-agent-events.jsonl"
 TELEMETRY_URL = os.environ.get("TELEMETRY_URL", "http://glasses-telemetry:8000")
 RELAY_URL = os.environ.get("RELAY_URL", "http://glasses-relay:8001")
 MEDIA_API_URL = os.environ.get("MEDIA_API_URL", "http://mediamtx:9997")
+AGENT_HOST = "host.docker.internal" if Path("/.dockerenv").exists() else "127.0.0.1"
+AGENT_URL = os.environ.get("VOICE_AGENT_URL", f"http://{AGENT_HOST}:8093").rstrip("/")
 
 
 def fetch_json(url: str) -> dict:
@@ -84,11 +86,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.serve_static()
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path == "/api/agent/command":
+            self.send_agent_command()
+            return
         if self.path.startswith("/api/services/"):
             result = service_control(self.path, "POST")
             self.send_json(result, 200 if "error" not in result else 500)
             return
         self.send_error(404)
+
+    def send_agent_command(self) -> None:
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://{host}", f"https://{host}"):
+            self.send_json({"error": "Send commands from the Control Room page."}, 403)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_json({"error": "Send the command as JSON."}, 415)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if not 0 < size <= 8192:
+            self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
+            return
+        request = Request(
+            f"{AGENT_URL}/command", data=self.rfile.read(size), method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=110) as response:
+                result, status = json.load(response), response.status
+        except HTTPError as error:
+            status = error.code
+            with error:
+                try:
+                    result = json.load(error)
+                except (OSError, ValueError):
+                    result = {"error": "The voice agent could not accept the command."}
+        except (OSError, ValueError):
+            result, status = {"error": "The voice agent is unavailable or did not reply in time."}, 503
+        self.send_json(result, status)
 
     def serve_static(self) -> None:
         relative = self.path.split("?", 1)[0].lstrip("/") or "index.html"

@@ -19,6 +19,15 @@
     button { border: 1px solid #315270; border-radius: 9px; padding: 8px 12px; color: var(--text); background: #17283e; cursor: pointer; } button:hover { border-color: var(--cyan); background: #1b3854; }
     .status-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; } .status { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: #0b1524; } .status strong { display: block; margin-top: 5px; font-size: 1.05rem; } .status small { color: var(--muted); } .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); }
     .events { grid-column: 1 / -1; } .event-list { max-height: 430px; overflow: auto; } .event { display: grid; grid-template-columns: 90px 110px 1fr; gap: 12px; padding: 11px 2px; border-bottom: 1px solid #1b2a3d; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .82rem; } .event:last-child { border: 0; } .event-time, .event-kind { color: var(--muted); } .event-kind { color: var(--cyan); } .event-data { color: #d8e6f8; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .agent-command { margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+    .agent-command label { display: block; margin-bottom: 7px; color: var(--muted); }
+    .command-row { display: flex; gap: 8px; }
+    .command-row input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: #0b1524; color: var(--text); font: inherit; }
+    .command-row input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+    .command-row button { flex-shrink: 0; }
+    .command-row button:disabled { opacity: .55; cursor: default; }
+    .command-reply { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .command-reply:empty { display: none; }
     .empty { color: var(--muted); padding: 30px 0; text-align: center; } .links { display: flex; flex-wrap: wrap; gap: 8px; } a { color: var(--cyan); }
     @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .events { grid-column: auto; } header { align-items: start; flex-direction: column; } }
   </style>
@@ -45,7 +54,17 @@
     </article>
     <article class="panel events">
       <div class="panel-head"><div><h2>Agent activity</h2><p class="sub">Transcripts, normalized commands, tool calls, and responses</p></div><span id="eventCount" class="sub">0 events</span></div>
-      <div class="panel-body"><div id="events" class="event-list"><div class="empty">Waiting for voice-agent events…</div></div></div>
+      <div class="panel-body">
+        <form id="agentCommand" class="agent-command">
+          <label for="commandText">Type a command for the agent</label>
+          <div class="command-row">
+            <input id="commandText" type="text" maxlength="1500" autocomplete="off" required>
+            <button id="sendCommand" type="submit">Send</button>
+          </div>
+          <p id="commandReply" class="command-reply" role="status" aria-live="polite"></p>
+        </form>
+        <div id="events" class="event-list"><div class="empty">Waiting for agent events…</div></div>
+      </div>
     </article>
   </section>
 </main>
@@ -149,6 +168,35 @@
   async function refreshEvents() {
     try { const r = await fetch('/api/events', { cache: 'no-store' }); const { events } = await r.json(); $('eventCount').textContent = `${events.length} events`; $('events').innerHTML = events.length ? events.slice().reverse().map(e => `<div class="event"><span class="event-time">${new Date(e.ts).toLocaleTimeString()}</span><span class="event-kind">${e.kind}</span><span class="event-data">${escapeHtml(JSON.stringify(e.data || {}))}</span></div>`).join('') : '<div class="empty">No events yet. Start the voice agent to populate this timeline.</div>'; } catch {}
   }
+  $('agentCommand').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = $('commandText');
+    const button = $('sendCommand');
+    const reply = $('commandReply');
+    const draft = input.value;
+    const text = draft.trim();
+    if (!text || button.disabled) return;
+    button.disabled = true;
+    reply.classList.remove('bad');
+    reply.textContent = 'Waiting for the agent…';
+    try {
+      const response = await fetch('/api/agent/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'The agent could not accept the command.');
+      reply.textContent = result.reply;
+      if (input.value === draft) input.value = '';
+      await refreshEvents();
+    } catch (error) {
+      reply.classList.add('bad');
+      reply.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
   function escapeHtml(value) { return value.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
   refreshStatus(); refreshServices(); refreshEvents(); setInterval(refreshStatus, 3000); setInterval(refreshServices, 3000); setInterval(refreshEvents, 1000);
 </script>

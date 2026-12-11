@@ -1,16 +1,32 @@
 """Test TonyPi's camera-to-movement loop with synthetic frames and motor calls."""
 
 import unittest
+from io import BytesIO
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
 from skills.tonypi.target_approach import (
-    ObservationError, Target, TargetNavigator, TargetSettings, detect_target,
+    ObservationError, Target, TargetNavigator, TargetSettings, detect_target, snapshot_jpeg,
 )
 from workflow import ToolFailure
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_extracts_one_jpeg_from_mjpeg_stream(self):
+        with patch("skills.tonypi.target_approach.urlopen", return_value=BytesIO(
+            b"--mjpgframe\r\nContent-Type: image/jpeg\r\n\r\n"
+            b"\xff\xd8frame\xff\xd9\r\n--mjpgframe\r\n\xff\xd8next\xff\xd9"
+        )):
+            self.assertEqual(snapshot_jpeg("http://robot:8081/stream"), b"\xff\xd8frame\xff\xd9")
+
+    def test_retries_when_first_stream_stalls(self):
+        stream = BytesIO(b"--mjpgframe\r\n\xff\xd8frame\xff\xd9")
+        with patch("skills.tonypi.target_approach.urlopen", side_effect=[TimeoutError(), stream]) as open_url:
+            self.assertEqual(snapshot_jpeg("http://robot:8081/stream"), b"\xff\xd8frame\xff\xd9")
+        self.assertEqual(open_url.call_count, 2)
 
 
 def frame(*balls: tuple[int, int, int]) -> np.ndarray:
@@ -51,7 +67,9 @@ class TargetApproachTests(unittest.TestCase):
         ])
         reply = nav.execute("tonypi_approach_target", {"target": "demo target"}, self.cancel)
         self.assertIn("calibrated gap", reply)
-        self.head.execute.assert_called_once_with("tonypi_look", {"direction": "center"}, self.cancel)
+        self.head.execute.assert_called_once_with(
+            "tonypi_set_head", {"pan": 1500, "tilt": 1500}, self.cancel,
+        )
         self.assertEqual(
             [call.args[0] for call in self.robot.robot_action.call_args_list],
             ["stand", "turn_left", "forward", "forward"],
@@ -84,10 +102,39 @@ class TargetApproachTests(unittest.TestCase):
     def test_no_motion_before_calibration(self):
         nav = self.approach([], width=None)
         reply = nav.execute("tonypi_approach_target", {"target": "demo target"}, self.cancel)
-        self.assertIn("TONYPI_TARGETS", reply)
+        self.assertIn("tonypi_calibrate_target", reply)
         self.robot.robot_action.assert_not_called()
         self.head.execute.assert_not_called()
         self.capture.assert_not_called()
+
+    def test_measured_stop_width_enables_later_approach_without_moving_during_measurement(self):
+        capture = Mock(side_effect=[
+            frame((160, 120, 28)),
+            frame((160, 120, 12)), frame((160, 120, 20)),
+            frame((160, 120, 30)), frame((160, 120, 30)),
+        ])
+        nav = TargetNavigator(TargetSettings(), self.robot, self.head, capture)
+        target = {"color": "red", "shape": "round"}
+        measured = nav.execute(
+            "tonypi_calibrate_target", {**target, "at_stop_distance": True}, self.cancel,
+        )
+        self.assertIn("Measured", measured)
+        self.robot.robot_action.assert_not_called()
+        self.assertIsNone(TargetSettings().resolve(target).stop_width)
+        self.assertIn("calibrated gap", nav.execute("tonypi_approach_target", target, self.cancel))
+        self.assertEqual(
+            [call.args[0] for call in self.robot.robot_action.call_args_list],
+            ["stand", "forward", "forward"],
+        )
+
+    def test_measurement_requires_explicit_stop_distance_confirmation(self):
+        nav = self.approach([], width=None)
+        reply = nav.execute(
+            "tonypi_calibrate_target", {"color": "red", "shape": "round"}, self.cancel,
+        )
+        self.assertIsInstance(reply, ToolFailure)
+        self.capture.assert_not_called()
+        self.robot.robot_action.assert_not_called()
 
     def test_cancel_while_observing_prevents_motion(self):
         def capture():

@@ -1,15 +1,31 @@
 """Launch the glasses agent with the enabled skill packages."""
 import argparse
+import os
+import shutil
 import sys
 from pathlib import Path
 
 from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
 from skills.registry import load_skills
+from text_input import serve_text_commands
 from vision import FrameCache
+
+
+def configure_ffmpeg(settings: dict[str, str]) -> None:
+    """Use an installed FFmpeg or the executable packaged with imageio-ffmpeg."""
+    if settings.get("FFMPEG_PATH"):
+        os.environ["FFMPEG_PATH"] = settings["FFMPEG_PATH"]
+    elif shutil.which("ffmpeg") is None:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            os.environ["FFMPEG_PATH"] = get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            pass
 
 
 def main() -> int:
     settings = load_local_env()
+    configure_ffmpeg(settings)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-host", default=settings.get("TONYPI_HOST", "192.168.1.9"))
     parser.add_argument(
@@ -63,7 +79,8 @@ def main() -> int:
             for text in args.text:
                 agent.handle_transcript(text)
         else:
-            listen_rtsp(agent, MODEL_PATH, open_vocabulary=args.open_vocabulary)
+            with serve_text_commands(agent):
+                listen_rtsp(agent, MODEL_PATH, open_vocabulary=args.open_vocabulary)
     except (ValueError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1

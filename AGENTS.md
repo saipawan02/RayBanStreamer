@@ -17,6 +17,12 @@
 
 Add voice-agent skills under `voice_agent/skills/<skill_name>/`. The launcher discovers packages that export `create_skill(settings, *, dry_run)` from `skill.py`. Keep device actions in the skill package and shared code in the voice runtime. `project_tools/` is reserved for project utilities and test scripts.
 
+## Voice Agent Routing
+
+- Gemini selects tools and arguments for normal spoken requests. Do not hardcode spoken phrases, regexes, or local fallback plans that select tools or build action sequences.
+- LangGraph executes Gemini's tool calls in order, validates arguments, and stops a sequence on failure or cancellation. Give Gemini the results before it chooses dependent steps or reports completion.
+- Keep tool definitions and robot calibration in the skill and MCP implementation. Speech vocabulary helps transcription only. The explicit emergency stop and workflow cancel are local so they can interrupt a running command.
+
 ## Coding Style
 
 Use four-space indentation, Python 3.11+ with type hints and `snake_case`, and official Kotlin style with `PascalCase` types and `camelCase` functions. Both Python packages configure Ruff with a 100-character line length. Use structured Kotlin coroutines, keep SDK collectors nonblocking, and route clock reads through `Clocks`.

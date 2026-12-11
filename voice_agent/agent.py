@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -21,7 +21,7 @@ from jsonschema import Draft202012Validator
 from prompt import SYSTEM_PROMPT
 from skills.registry import index_tools
 from vision import capture_frame
-from workflow import ExecutionFlow, ToolFailure, TransientModelError
+from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResult, TransientModelError
 
 ROOT = Path(__file__).resolve().parents[1]
 RTSP_URL = "rtsp://localhost:8554/glasses"
@@ -33,7 +33,8 @@ WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
 WAKE_START = re.compile(r"^(?:hey|he)[\s,!.?]*$", re.IGNORECASE)
 GLASSES_PREFIX = re.compile(r"^glasses\b[\s,!.?]*", re.IGNORECASE)
 PUNCTUATION = re.compile(r"[^a-z0-9 ]+")
-STOP_COMMANDS = frozenset({"stop", "stop robot", "stand", "cancel workflow", "stop workflow"})
+STOP_COMMANDS = frozenset({"stop", "stop robot", "cancel workflow", "stop workflow"})
+RECENT_VIEW_SECONDS = 180
 START_VISUAL_COMMANDS = (
     "start this robot", "start the robot", "start robot", "connect this robot",
 )
@@ -103,10 +104,11 @@ class GeminiRouter:
     def route(
         self, command: str, skills, *, connected: str | None, frame: bytes | None,
         history: list[dict] | None = None, timeout: float = 30,
+        recent_view: str | None = None, glasses_available: bool = True,
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if getattr(skill, "vision_tools", ())]
-        if visual:
+        if visual and (glasses_available or frame is not None):
             tools.append({
                 "type": "function",
                 "name": "identify_device",
@@ -116,11 +118,12 @@ class GeminiRouter:
                     "answer": {"type": "string"},
                 }, "required": ["target", "answer"]},
             })
-            tools.append({
-                "type": "function", "name": "request_camera_view",
-                "description": "Read a fresh frame from the user's glasses camera.",
-                "parameters": {"type": "object", "properties": {}},
-            })
+            if glasses_available:
+                tools.append({
+                    "type": "function", "name": "request_camera_view",
+                    "description": "Read a fresh frame from the user's glasses camera.",
+                    "parameters": {"type": "object", "properties": {}},
+                })
         descriptions = "\n".join(
             f"{skill.identifier}: {getattr(skill, 'visual_description', '')}\n"
             f"State: {getattr(skill, 'context', 'available')}\n"
@@ -134,6 +137,9 @@ class GeminiRouter:
         prompt = (
             f"{SYSTEM_PROMPT}\n\n"
             f"Connected device: {connected or 'none'}.\n"
+            f"Most recent camera viewpoint: {recent_view or 'none'}. "
+            "This identifies the source of the previous view, not a current image.\n"
+            f"Glasses camera available: {glasses_available}.\n"
             f"Published stream names: {streams or 'none'}.\nRegistered skills:\n{descriptions}"
         )
         inputs: list[dict] = [{"type": "text", "text": command}]
@@ -174,12 +180,13 @@ class GeminiRouter:
             raise GeminiError("Gemini returned an unreadable response.") from error
         steps = result.get("steps", [])
         calls = [step for step in steps if step.get("type") == "function_call"]
-        if len(calls) == 1:
-            if not calls[0].get("id"):
-                raise GeminiError("Gemini returned a tool call without a call ID.")
-            return {**calls[0], "history": [*steps_input, *steps]}
         if calls:
-            raise GeminiError("Gemini chose multiple actions. Please ask for one action at a time.")
+            if any(not isinstance(call.get("id"), str) or not call["id"] for call in calls):
+                raise GeminiError("Gemini returned a tool call without a call ID.")
+            continuation = [*steps_input, *steps]
+            if len(calls) == 1:
+                return {**calls[0], "history": continuation}
+            return {"calls": calls, "history": continuation}
         reply = " ".join(
             part["text"] for step in steps if step.get("type") == "model_output"
             for part in step.get("content", []) if part.get("type") == "text" and part.get("text")
@@ -200,6 +207,8 @@ class VoiceAgent:
             if bind is not None:
                 bind(self.skills)
         self.skill = self.skills[0] if len(self.skills) == 1 else None
+        self.recent_view: str | None = None
+        self.recent_view_at = 0.0
         self.frame_capture = frame_capture
         self.feedback = feedback
         self.feedback_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=8)
@@ -228,12 +237,13 @@ class VoiceAgent:
         current = sessions[0] if len(sessions) == 1 else None
         if current != self.session_id:
             self.session_id = current
+            self.recent_view = None
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
 
-    def _speak(self, message: str) -> None:
+    def _speak(self, message: str, *, audio: bool = True) -> None:
         print(f"AGENT: {message}", flush=True)
-        if not self.feedback or not self.session_id:
+        if not audio or not self.feedback or not self.session_id:
             return
         try:
             self.feedback_queue.put_nowait((self.session_id, message))
@@ -262,7 +272,9 @@ class VoiceAgent:
         except (HTTPError, URLError, TimeoutError, ValueError) as error:
             print(f"Glasses feedback failed: {error}", flush=True)
 
-    def _execute(self, skill, name: str, arguments: dict, cancel: threading.Event) -> str:
+    def _execute(
+        self, skill, name: str, arguments: dict, cancel: threading.Event,
+    ) -> str | ToolImageResult | ToolFramesResult:
         self.skill = skill
         record_event("tool_call", {"skill": skill.identifier, "tool": name})
         started = time.monotonic()
@@ -271,8 +283,13 @@ class VoiceAgent:
                 return ToolFailure("Workflow stopped.")
             execute_step = getattr(skill, "execute_step", None)
             if execute_step:
-                return execute_step(name, arguments, cancel)
-            return skill.execute(name, arguments)
+                result = execute_step(name, arguments, cancel)
+            else:
+                result = skill.execute(name, arguments)
+            if isinstance(result, (ToolImageResult, ToolFramesResult)):
+                self.recent_view = skill.identifier
+                self.recent_view_at = time.monotonic()
+            return result
         finally:
             record_event("tool_finished", {
                 "skill": skill.identifier, "tool": name,
@@ -289,20 +306,14 @@ class VoiceAgent:
         return next((skill.identifier for skill in self.skills
                      if getattr(skill, "vision_tools", ()) and skill.connected), None)
 
-    def _dispatch(self, command: str, command_text: str, cancel: threading.Event) -> str:
-        connected = self._connected_device()
-        local = []
+    def _dispatch(
+        self, command: str, command_text: str, cancel: threading.Event, *, from_glasses: bool,
+    ) -> str:
         for skill in self.skills:
-            choose = getattr(skill, "local_choice", None)
-            choice = choose(command) if choose else None
-            if choice and choice[0] in getattr(skill, "local_tools", ()):
-                local.append((skill, *choice))
-        if len(local) == 1:
-            skill, name, arguments = local[0]
-            if name in getattr(skill, "vision_tools", ()) and not skill.connected:
-                return "No robot is connected."
-            return self._execute(skill, name, arguments, cancel)
-
+            begin_workflow = getattr(skill, "begin_workflow", None)
+            if begin_workflow is not None:
+                begin_workflow()
+        connected = self._connected_device()
         frame = None
         if command in VISUAL_COMMANDS or (not connected and any(
             command in getattr(skill, "vision_phrases", ()) for skill in self.skills
@@ -310,19 +321,26 @@ class VoiceAgent:
             frame = self._camera_frame()
         return self.flow.run(
             cancel=cancel, frame=frame, emit=record_event,
+            completion_required=lambda: any(
+                getattr(skill, "needs_visual_completion", False) for skill in self.skills
+            ),
             decide=lambda view, history, timeout: self.router.route(
                 command_text, self.skills, connected=self._connected_device(), frame=view,
                 history=history, timeout=timeout,
+                recent_view=(self.recent_view if self.recent_view is not None
+                             and time.monotonic() - self.recent_view_at < RECENT_VIEW_SECONDS else None),
+                glasses_available=self.session_id is not None,
             ),
             execute=lambda decision, view: self._apply_decision(
-                decision, view, command_text, cancel,
+                decision, view, command_text, cancel, from_glasses=from_glasses,
             ),
         )
 
     def _apply_decision(
         self, decision: dict, frame: bytes | None, command_text: str, cancel: threading.Event,
-    ) -> tuple[str, bytes | None]:
-        if self.feedback:
+        *, from_glasses: bool,
+    ) -> tuple[str, bytes | tuple[tuple[str, bytes], ...] | None]:
+        if from_glasses and self.feedback:
             session_id = self.session_id
             self._refresh_session()
             if self.session_id != session_id:
@@ -337,7 +355,10 @@ class VoiceAgent:
             return ToolFailure("Gemini returned invalid tool arguments. Please try again."), None
         if name == "request_camera_view" and not arguments:
             try:
-                return "Fresh glasses camera frame.", self._camera_frame()
+                image = self._camera_frame()
+                self.recent_view = "glasses"
+                self.recent_view_at = time.monotonic()
+                return "Fresh glasses camera frame.", image
             except CameraUnavailable:
                 return ToolFailure("I couldn't get a fresh camera view."), None
         if name == "identify_device" and frame:
@@ -368,7 +389,12 @@ class VoiceAgent:
         check = getattr(skill, "validate_request", None)
         if check and (message := check(name, arguments, command_text)):
             return ToolFailure(message), None
-        return self._execute(skill, name, arguments, cancel), None
+        result = self._execute(skill, name, arguments, cancel)
+        if isinstance(result, ToolImageResult):
+            return result.text, result.jpeg
+        if isinstance(result, ToolFramesResult):
+            return result.text, result.frames
+        return result, None
 
     def command_from_transcript(self, transcript: str) -> str | None:
         """Apply the wake gate as final transcripts arrive, before queueing commands."""
@@ -404,7 +430,7 @@ class VoiceAgent:
         with self._run_lock:
             return self._command_epoch
 
-    def request_stop(self, *, background: bool = False) -> str | None:
+    def request_stop(self, *, background: bool = False, audio: bool = True) -> str | None:
         """Cancel the run and invalidate queued commands before contacting hardware."""
         with self._run_lock:
             self._command_epoch += 1
@@ -433,7 +459,7 @@ class VoiceAgent:
                 reply = " ".join(results) if results else (
                     "Workflow stopped." if running else "No robot is connected."
                 )
-                self._speak(reply)
+                self._speak(reply, audio=audio)
                 record_event("response", {"text": reply})
                 return reply
             finally:
@@ -453,12 +479,26 @@ class VoiceAgent:
             return self.request_stop()
         return self.handle_command(command_text, epoch=self.command_epoch)
 
-    def handle_command(self, command_text: str, *, epoch: int) -> str | None:
+    def handle_text(self, text: str) -> str | None:
+        """Run typed input through the same workflow without a wake word or audio session."""
+        command_text = WAKE.sub("", text.strip(), count=1)
+        command = normalize(command_text)
+        if not command:
+            raise ValueError("Enter a command for the agent.")
+        if command in STOP_COMMANDS:
+            record_event("command", {"text": command, "source": "text"})
+            return self.request_stop(audio=False)
+        return self.handle_command(command_text, epoch=self.command_epoch, source="text")
+
+    def handle_command(
+        self, command_text: str, *, epoch: int, source: Literal["voice", "text"] = "voice",
+    ) -> str | None:
         command = normalize(command_text)
         if not command:
             return None
         self._refresh_session()
-        if not self.session_id and self.feedback:
+        from_glasses = source == "voice"
+        if from_glasses and not self.session_id and self.feedback:
             record_event("agent_error", {"stage": "session", "message": "No unique glasses control session."})
             return None
         now = time.monotonic()
@@ -471,10 +511,10 @@ class VoiceAgent:
             self._active_cancel = cancel
             self.last_command, self.last_at = command, now
         print(f"COMMAND: {command}", flush=True)
-        record_event("command", {"text": command})
+        record_event("command", {"text": command, "source": source})
         started = time.monotonic()
         try:
-            message = self._dispatch(command, command_text, cancel)
+            message = self._dispatch(command, command_text, cancel, from_glasses=from_glasses)
         except GeminiError as error:
             message = str(error)
             record_event("agent_error", {"stage": "gemini", "message": message})
@@ -489,10 +529,11 @@ class VoiceAgent:
             with self._run_lock:
                 self._active_cancel = None
         if cancel.is_set():
-            return "Workflow stopped."
-        self._speak(message)
+            message = "Workflow stopped."
+        else:
+            self._speak(message, audio=from_glasses)
         record_event("response", {
-            "text": message, "duration_ms": round((time.monotonic() - started) * 1000),
+            "text": message, "source": source, "duration_ms": round((time.monotonic() - started) * 1000),
         })
         return message
 

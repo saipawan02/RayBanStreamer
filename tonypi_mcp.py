@@ -6,8 +6,9 @@ Talks to:
   - Watchtower-Lite / TonyPi action server (default http://192.168.1.7:8082)
 
 Configure via environment variables:
-  TONYPI_IP          Robot IP (default: 192.168.1.7)
-  TONYPI_HH_PORT     head-hand_server.py port (default: 8084)
+  TONYPI_HOST        Robot host (legacy alias: TONYPI_IP; default: 192.168.1.7)
+  TONYPI_HEAD_PORT   Head endpoint (defaults to TONYPI_HH_PORT)
+  TONYPI_HH_PORT     Head/hand server port (default: 8084)
   TONYPI_ACTION_PORT Body action server port (default: 8082)
 """
 
@@ -19,22 +20,15 @@ import urllib.request
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel, Field, StrictInt
 
-PI_IP = os.environ.get("TONYPI_IP", "192.168.1.7")
+from voice_agent.skills.tonypi.actuators import DEFAULT_JOINTS, JOINT_IDS, JOINTS, POSE_KEYS
+
+PI_IP = os.environ.get("TONYPI_HOST") or os.environ.get("TONYPI_IP", "192.168.1.7")
 HH_PORT = int(os.environ.get("TONYPI_HH_PORT", "8084"))
+HEAD_PORT = int(os.environ.get("TONYPI_HEAD_PORT", str(HH_PORT)))
 ACTION_PORT = int(os.environ.get("TONYPI_ACTION_PORT", "8082"))
-PAN_DIRECTION = -1.0
 
-DEFAULT_JOINTS = {
-    "left_shoulder_side":  {"id": 7,  "min": 450, "max": 940, "center": 840},
-    "left_shoulder_fwd":   {"id": 8,  "min": 350, "max": 850, "center": 750},
-    "left_elbow":          {"id": 6,  "min": 400, "max": 700, "center": 570},
-    "left_hand":           {"id": 18, "min": 100, "max": 900, "center": 500, "open": 250, "close": 700},
-    "right_shoulder_side": {"id": 15, "min": 95,  "max": 580, "center": 175},
-    "right_shoulder_fwd":  {"id": 16, "min": 180, "max": 660, "center": 267},
-    "right_elbow":         {"id": 14, "min": 350, "max": 650, "center": 485},
-    "right_hand":          {"id": 17, "min": 400, "max": 900, "center": 503, "open": 400, "close": 800},
-}
 
 BODY_ACTIONS = {
     "move": ["go_forward", "back_fast", "left_move_fast", "right_move_fast", "stand"],
@@ -56,25 +50,30 @@ WALK_MAP = {
 }
 
 
-def _load_joints() -> dict:
-    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arm_config.json")
-    if os.path.exists(cfg_path):
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data.get("joints"), dict):
-                return data["joints"]
-        except Exception:
-            pass
-    return DEFAULT_JOINTS
-
-
-JOINTS = _load_joints()
 mcp = FastMCP("tonypi-control")
+
+
+ArmPose = Literal["center", "forward", "out", "in", "open", "close", "up"]
+
+
+class ArmInterpolation(BaseModel):
+    start: ArmPose
+    end: ArmPose
+    fraction: float = Field(ge=0, le=1, strict=True)
+
+
+class ArmPosition(BaseModel):
+    joint: str | None = None
+    servo_id: StrictInt | None = None
+    target: StrictInt | ArmPose | ArmInterpolation
 
 
 def _hh_url(path: str) -> str:
     return f"http://{PI_IP}:{HH_PORT}{path}"
+
+
+def _head_url(path: str) -> str:
+    return f"http://{PI_IP}:{HEAD_PORT}{path}"
 
 
 def _action_url(name: str) -> str:
@@ -107,8 +106,8 @@ def _request_json(url: str, payload: dict | None = None, timeout: float = 5.0) -
 
 @mcp.tool()
 def get_status() -> dict:
-    """Get current TonyPi head pan/tilt and upper-body arm/hand servo states."""
-    return _request_json(_hh_url("/status"))
+    """Get current head pan and tilt, plus arm/hand status when using the combined service."""
+    return _request_json(_head_url("/status"))
 
 
 @mcp.tool()
@@ -129,32 +128,19 @@ def scan_servos(ids: list[int] | None = None, fast: bool = True, rx: bool = Fals
 
 @mcp.tool()
 def move_head(
-    pan: float | None = None,
-    tilt: float | None = None,
-    d_pan: float = 0.0,
-    d_tilt: float = 0.0,
-    center: bool = False,
+    pan: StrictInt,
+    tilt: StrictInt,
 ) -> dict:
-    """Move TonyPi's head; positive d_pan turns right and positive d_tilt looks up. Absolute targets are raw pulses."""
-    payload: dict = {}
-    if center:
-        payload["center"] = True
-    else:
-        if pan is not None:
-            payload["pan"] = pan
-        if tilt is not None:
-            payload["tilt"] = tilt
-        if d_pan != 0.0:
-            payload["d_pan"] = PAN_DIRECTION * d_pan
-        if d_tilt != 0.0:
-            payload["d_tilt"] = d_tilt
-    return _request_json(_hh_url("/head"), payload)
+    """Set TonyPi's head pan and tilt to absolute values from 1000 to 2000."""
+    if any(type(value) is not int or not 1000 <= value <= 2000 for value in (pan, tilt)):
+        return {"ok": False, "validation_error": "Head values must be integers from 1000 to 2000."}
+    return _request_json(_head_url("/head"), {"pan": pan, "tilt": tilt})
 
 
 @mcp.tool()
 def center_head() -> dict:
     """Center TonyPi's head pan and tilt to neutral."""
-    return _request_json(_hh_url("/head"), {"center": True})
+    return _request_json(_head_url("/head"), {"pan": 1500, "tilt": 1500})
 
 
 # --- Hand & Arm Movement (Bus Servos) ---
@@ -172,15 +158,7 @@ def move_arms(
     duration_ms: int | None = None,
     center: bool = False,
 ) -> dict:
-    """Move TonyPi's arm/hand servos by joint name (clamped to arm_config.json limits).
-
-    Key calibrated ranges:
-      left_shoulder_side (ID 7): 450-940, center=840, out=500, in=938
-      left_shoulder_fwd  (ID 8): 350-850, center=750, fwd=373
-      right_shoulder_side(ID 15): 95-580, center=175, out=510, in=97
-      right_shoulder_fwd (ID 16): 180-660, center=267, fwd=630
-      right_hand         (ID 17): 400-900, center=503, open=400, close=800
-    """
+    """Send arm/hand targets by joint name. The robot's hand server applies its limits."""
     payload: dict = {}
     if center:
         payload["center"] = True
@@ -194,12 +172,79 @@ def move_arms(
         "right_elbow": right_elbow,
         "left_hand": left_hand,
     }
-    for k, v in fields.items():
-        if v is not None:
-            payload[k] = v
+    for joint, pulse in fields.items():
+        if pulse is None:
+            continue
+        default = DEFAULT_JOINTS[joint]
+        config = JOINTS.get(joint, default)
+        if "_shoulder_" in joint or config["id"] != default["id"]:
+            # The Pi service calls these joints pitch/roll. Servo IDs match its wire protocol.
+            payload.setdefault("servos", {})[str(config["id"])] = pulse
+        else:
+            payload[joint] = pulse
     if duration_ms is not None:
         payload["duration"] = int(duration_ms)
     return _request_json(_hh_url("/hand"), payload)
+
+
+@mcp.tool()
+def position_arms(positions: list[ArmPosition]) -> dict:
+    """Move calibrated arm or gripper servos by joint name or bus ID."""
+    if not positions:
+        return {"ok": False, "validation_error": "Choose at least one arm joint."}
+    targets: dict[str, int | float] = {}
+    ids: dict[str, int] = {}
+    for position in positions:
+        joint, requested = position.joint, position.target
+        if (joint is None) == (position.servo_id is None):
+            return {
+                "ok": False, "validation_error": "Specify either a joint name or a servo ID for each target.",
+            }
+        if position.servo_id is not None:
+            matches = [name for name, servo_id in JOINT_IDS.items() if servo_id == position.servo_id]
+            if len(matches) != 1:
+                return {
+                    "ok": False, "validation_error": f"No unique calibrated arm joint for servo {position.servo_id}.",
+                }
+            joint = matches[0]
+        if joint not in DEFAULT_JOINTS or joint in targets:
+            return {"ok": False, "validation_error": f"Choose a supported joint once per move: {joint}."}
+        config = JOINTS.get(joint, DEFAULT_JOINTS[joint])
+        if isinstance(requested, ArmInterpolation):
+            start = config.get(POSE_KEYS[requested.start])
+            end = config.get(POSE_KEYS[requested.end])
+            if (start is None or end is None or not config["min"] <= start <= config["max"]
+                    or not config["min"] <= end <= config["max"]):
+                return {"ok": False, "validation_error": f"{joint} needs two calibrated interpolation endpoints."}
+            pulse = round(start + (end - start) * requested.fraction)
+        else:
+            pulse = config.get(POSE_KEYS[requested]) if isinstance(requested, str) else requested
+        if pulse is None:
+            return {"ok": False, "validation_error": f"{joint} has no calibrated {requested} pose."}
+        if not config["min"] <= pulse <= config["max"]:
+            return {"ok": False, "validation_error": (
+                f"{joint} requires a pulse from {config['min']} to {config['max']}."
+            )}
+        targets[joint] = pulse
+        ids[joint] = config["id"]
+
+    result = move_arms(**targets, duration_ms=1000)
+    if result.get("ok") is not True:
+        return result
+    state = result.get("data")
+    joints = state.get("joints") if isinstance(state, dict) else None
+    if not isinstance(joints, dict):
+        return {"ok": False, "validation_error": "TonyPi did not report the resulting arm targets."}
+    reported = {entry.get("id"): entry for entry in joints.values() if isinstance(entry, dict)}
+    pulses = {}
+    for joint, servo_id in ids.items():
+        entry = reported.get(servo_id, {})
+        requested = targets[joint]
+        expected = min(entry.get("max", requested), max(entry.get("min", requested), requested))
+        if entry.get("target") != expected:
+            return {"ok": False, "validation_error": f"TonyPi did not confirm the target for {joint}."}
+        pulses[joint] = expected
+    return {**result, "pulses": pulses}
 
 
 @mcp.tool()

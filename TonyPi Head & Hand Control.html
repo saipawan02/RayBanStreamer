@@ -1,0 +1,1582 @@
+<!DOCTYPE html>
+<!-- saved from url=(0026)https://192.168.1.50:8443/ -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TonyPi Head &amp; Hand Control</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121417;
+      color: #e6edf3;
+      margin: 0;
+      padding: 20px;
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+
+    .card {
+      background: #1c2128;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 16px;
+    }
+
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 12px;
+      color: #f0f6fc;
+    }
+
+    .row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+
+    .joint-group {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .joint-group h3 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #8b949e;
+    }
+
+    .slider-item {
+      margin-bottom: 12px;
+    }
+
+    .slider-item:last-child {
+      margin-bottom: 0;
+    }
+
+    label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 14px;
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    select {
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px 10px;
+    }
+
+    input[type="range"] {
+      width: 100%;
+    }
+
+    button {
+      background: #238636;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    button.secondary {
+      background: #30363d;
+    }
+
+    button.warn {
+      background: #9e6a03;
+    }
+
+    button.quest-on {
+      background: #da3633;
+    }
+
+    button:hover {
+      opacity: 0.9;
+    }
+
+    .cam-box {
+      background: #0d1117;
+      border-radius: 8px;
+      overflow: hidden;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .cam-box img {
+      max-width: 100%;
+      display: block;
+    }
+
+    .meta {
+      font-size: 13px;
+      color: #8b949e;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #30363d;
+      color: #8b949e;
+      margin-left: 6px;
+    }
+
+    .badge.online {
+      background: #1f4d2b;
+      color: #7ee787;
+    }
+
+    .scan-box {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #c9d1d9;
+      margin-top: 10px;
+      white-space: pre-wrap;
+      display: none;
+    }
+  </style>
+</head>
+
+<body data-new-gr-c-s-check-loaded="14.1354.0" data-gr-ext-installed="">
+  <canvas id="xrCanvas" style="display:none;"></canvas>
+
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <label style="margin:0; gap:8px; align-items:center;">
+          <span>Pi IP:</span>
+          <input id="piIp" type="text" value="192.168.1.7" size="15">
+        </label>
+        <label style="margin:0; gap:8px; align-items:center;">
+          <span>Port:</span>
+          <input id="piPort" type="number" value="8084" style="width:80px;">
+        </label>
+        <label style="margin:0; gap:8px; align-items:center;">
+          <span>Action Port:</span>
+          <input id="actionPort" type="number" value="8082" style="width:80px;">
+        </label>
+        <label style="margin:0; gap:8px; align-items:center;">
+          <span>Step (µs):</span>
+          <input id="stepSize" type="number" value="15" min="1" max="200" style="width:70px;">
+        </label>
+        <button class="secondary" type="button" onclick="syncFromPi()">Sync</button>
+        <button type="button" onclick="centerHead()">Center Head (C)</button>
+        <button id="xrBtn" class="secondary" type="button" onclick="toggleQuest()">Quest Head: OFF</button>
+        <button id="xrArmsBtn" class="secondary" type="button" onclick="toggleQuestArms()">Quest Arms: OFF</button>
+        <span id="statusText" class="meta">Ready</span>
+      </div>
+
+      <h2 class="card-title">Head (PWM Servos)</h2>
+
+      <div class="slider-item">
+        <label>
+          <span>Servo 2 — Pan</span>
+          <span id="panVal">1500</span>
+        </label>
+        <input id="panSlider" type="range" min="800" max="2200" step="1" value="1500">
+      </div>
+
+      <div class="slider-item">
+        <label>
+          <span>Servo 1 — Tilt</span>
+          <span id="tiltVal">1500</span>
+        </label>
+        <input id="tiltSlider" type="range" min="1000" max="2000" step="1" value="1500">
+      </div>
+
+      <p class="meta" style="margin: 12px 0 0;">
+        Keys: <strong>Left/Right</strong> = Pan &nbsp;|&nbsp; <strong>Up/Down</strong> = Tilt &nbsp;|&nbsp;
+        <strong>C</strong> = Center Head
+      </p>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <h2 class="card-title" style="margin: 0;">Hands &amp; Arms (Serial Bus Servos)</h2>
+        <span id="handStatusText" class="meta">Sent ID 8 -&gt; 100 (400 ms)</span>
+      </div>
+
+      <div class="row">
+        <button type="button" onclick="centerHands()">Center Arms/Hands</button>
+        <button class="secondary" type="button" onclick="runAction('open_hands')">Open Hands</button>
+        <button class="secondary" type="button" onclick="runAction('close_hands')">Close Hands</button>
+        <button class="secondary" type="button" onclick="runAction('wave_left')">Wave Left</button>
+        <button class="secondary" type="button" onclick="runAction('wave_right')">Wave Right</button>
+        <button class="secondary" type="button" onclick="scanServos()">Scan Bus IDs</button>
+        <button class="warn" type="button" onclick="setTorque(false)">Release Torque</button>
+        <button class="secondary" type="button" onclick="setTorque(true)">Enable Torque</button>
+      </div>
+
+      <div class="row" style="background:#161b22; border:1px solid #30363d; border-radius:8px; padding:10px; margin-bottom:4px;">
+        <span style="font-size:13px; font-weight:600; color:#8b949e; white-space:nowrap;">Quest Arms</span>
+        <label style="margin:0; gap:6px; align-items:center; font-size:13px;">
+          <span>Mode</span>
+          <select id="armControlMode" onchange="ctrlRef.left=null; ctrlRef.right=null; ctrlBase.left=null; ctrlBase.right=null;">
+            <option value="position" selected="">Position (Directional)</option>
+            <option value="rotation">Rotation (Wrist)</option>
+          </select>
+        </label>
+        <label style="margin:0; gap:6px; align-items:center; font-size:13px;">
+          <span>Pos scale (u/m)</span>
+          <input id="armPosScale" type="number" value="1200" min="200" max="4000" step="50" style="width:72px;" title="Servo units per meter of hand movement">
+        </label>
+        <label style="margin:0; gap:6px; align-items:center; font-size:13px;">
+          <span>Shoulder scale</span>
+          <input id="armShoulderScale" type="number" value="6" min="1" max="20" step="0.5" style="width:60px;" title="Servo units per degree of controller pitch/yaw">
+        </label>
+        <label style="margin:0; gap:6px; align-items:center; font-size:13px;">
+          <span>Elbow scale</span>
+          <input id="armElbowScale" type="number" value="5" min="1" max="20" step="0.5" style="width:60px;" title="Servo units per degree of controller roll">
+        </label>
+        <label style="margin:0; gap:6px; align-items:center; font-size:13px;">
+          <span>Deadzone°</span>
+          <input id="armDeadzone" type="number" value="3" min="0" max="15" step="0.5" style="width:55px;">
+        </label>
+        <button class="secondary" type="button" onclick="loadArmConfig()" style="padding:5px 10px; font-size:12px;">Reload Config</button>
+        <span id="questArmsStatus" class="meta">Arms tracking OFF</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="joint-group">
+          <h3>Left Arm &amp; Hand</h3>
+          <div id="leftJoints"><div class="slider-item"><label><span>ID 7 — Shoulder Side<span class="badge">unprobed</span></span><span>840</span></label><input type="range" min="450" max="940" step="1"></div><div class="slider-item"><label><span>ID 8 — Shoulder Fwd/Back<span class="badge">unprobed</span></span><span>734</span></label><input type="range" min="350" max="850" step="1"></div><div class="slider-item"><label><span>ID 6 — Elbow (disabled)<span class="badge">offline</span></span><span>550</span></label><input type="range" min="100" max="900" step="1"></div><div class="slider-item"><label><span>ID 18 — Hand (disabled)<span class="badge">offline</span></span><span>500</span></label><input type="range" min="100" max="900" step="1"></div></div>
+        </div>
+        <div class="joint-group">
+          <h3>Right Arm &amp; Hand</h3>
+          <div id="rightJoints"><div class="slider-item"><label><span>ID 15 — Shoulder Side<span class="badge">unprobed</span></span><span>175</span></label><input type="range" min="95" max="580" step="1"></div><div class="slider-item"><label><span>ID 16 — Shoulder Fwd/Back<span class="badge">unprobed</span></span><span>267</span></label><input type="range" min="180" max="660" step="1"></div><div class="slider-item"><label><span>ID 14 — Elbow (disabled)<span class="badge">offline</span></span><span>450</span></label><input type="range" min="100" max="900" step="1"></div><div class="slider-item"><label><span>ID 17 — Hand / Gripper<span class="badge">offline</span></span><span>500</span></label><input type="range" min="400" max="900" step="1"></div></div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top: 14px; margin-bottom: 0;">
+        <span class="meta">Direct Bus Servo:</span>
+        <label style="margin:0; gap:6px; align-items:center;">
+          <span>ID</span>
+          <input id="directId" type="number" value="17" min="1" max="253" style="width:65px;">
+        </label>
+        <label style="margin:0; gap:6px; align-items:center;">
+          <span>Pulse</span>
+          <input id="directPulse" type="number" value="500" min="0" max="1000" style="width:75px;">
+        </label>
+        <label style="margin:0; gap:6px; align-items:center;">
+          <span>Duration (ms)</span>
+          <input id="directDur" type="number" value="400" min="20" max="5000" style="width:80px;">
+        </label>
+        <button class="secondary" type="button" onclick="sendDirectServo()">Move ID</button>
+      </div>
+
+      <div id="scanOutput" class="scan-box"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <h2 class="card-title" style="margin: 0;">Body &amp; Leg Actions (Watchtower-Lite)</h2>
+        <span id="bodyStatusText" class="meta">Ready</span>
+      </div>
+      <div id="bodyActionsHost"><div class="meta" style="margin: 10px 0px 6px; font-weight: 600;">Move</div><div class="row" style="margin-bottom: 6px;"><button type="button" class="secondary">▲ FW</button><button type="button" class="secondary">◄ LEFT</button><button type="button" class="quest-on">STOP</button><button type="button" class="secondary">RIGHT ►</button><button type="button" class="secondary">▼ BACK</button></div><div class="meta" style="margin: 10px 0px 6px; font-weight: 600;">Turn &amp; Steer</div><div class="row" style="margin-bottom: 6px;"><button type="button" class="secondary">Turn Left</button><button type="button" class="secondary">Turn Right</button><button type="button" class="secondary">March</button><button type="button" class="secondary">Stand Slow</button></div><div class="meta" style="margin: 10px 0px 6px; font-weight: 600;">Combat &amp; Kicks</div><div class="row" style="margin-bottom: 6px;"><button type="button" class="secondary">Left Kick</button><button type="button" class="secondary">Right Kick</button><button type="button" class="secondary">L Side Kick</button><button type="button" class="secondary">R Side Kick</button><button type="button" class="secondary">Left Hook</button><button type="button" class="secondary">Right Hook</button><button type="button" class="secondary">Wing Chun</button></div><div class="meta" style="margin: 10px 0px 6px; font-weight: 600;">Performances &amp; Fitness</div><div class="row" style="margin-bottom: 6px;"><button type="button" class="secondary">Push-ups</button><button type="button" class="secondary">Sit-ups</button><button type="button" class="secondary">Squat</button><button type="button" class="secondary">Wave</button><button type="button" class="secondary">Bow</button><button type="button" class="secondary">Jugong</button><button type="button" class="secondary">Celebrate</button><button type="button" class="secondary">Twist Waist</button><button type="button" class="secondary">Weightlifting</button></div><div class="meta" style="margin: 10px 0px 6px; font-weight: 600;">Recovery</div><div class="row" style="margin-bottom: 6px;"><button type="button" class="secondary">Get Up Front</button><button type="button" class="secondary">Get Up Back</button></div></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <span class="meta">Optional MJPEG Stream</span>
+        <div class="row" style="margin:0;">
+          <input id="camUrl" type="text" value="https://192.168.1.50:8443/stream" size="28">
+          <button class="secondary" type="button" onclick="loadCam()">Connect Cam</button>
+        </div>
+      </div>
+      <div class="cam-box">
+        <img id="camImg" crossorigin="anonymous" alt="Camera stream off">
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const piIpEl = document.getElementById("piIp");
+    const piPortEl = document.getElementById("piPort");
+    const actionPortEl = document.getElementById("actionPort");
+    const stepEl = document.getElementById("stepSize");
+    const panSlider = document.getElementById("panSlider");
+    const tiltSlider = document.getElementById("tiltSlider");
+    const panVal = document.getElementById("panVal");
+    const tiltVal = document.getElementById("tiltVal");
+    const statusText = document.getElementById("statusText");
+    const handStatusText = document.getElementById("handStatusText");
+    const bodyStatusText = document.getElementById("bodyStatusText");
+    const scanOutput = document.getElementById("scanOutput");
+    const camUrlEl = document.getElementById("camUrl");
+    const camImg = document.getElementById("camImg");
+    const xrBtn = document.getElementById("xrBtn");
+    const xrCanvas = document.getElementById("xrCanvas");
+
+    const DEFAULT_ARM_CONFIG = {
+      joints: {
+        left_shoulder_side:  { id: 7,  side: "left",  axis: "sideways", enabled: true,  min: 450, max: 940, center: 840, pos_axis: "dz", pos_dir: -1, rot_dir: 1 },
+        left_shoulder_fwd:   { id: 8,  side: "left",  axis: "forward",  enabled: true,  min: 350, max: 850, center: 750, pos_axis: "dy", pos_dir: 1,  rot_dir: -1 },
+        left_elbow:          { id: 6,  side: "left",  axis: "elbow",    enabled: false, min: 400, max: 700, center: 570 },
+        left_hand:           { id: 18, side: "left",  axis: "gripper",  enabled: false, min: 100, max: 900, center: 500 },
+        right_shoulder_side: { id: 15, side: "right", axis: "sideways", enabled: true,  min: 95,  max: 580, center: 175, pos_axis: "dx", pos_dir: 1,  rot_dir: 1 },
+        right_shoulder_fwd:  { id: 16, side: "right", axis: "forward",  enabled: true,  min: 180, max: 660, center: 267, pos_axis: "dy", pos_dir: -1, rot_dir: 1 },
+        right_elbow:         { id: 14, side: "right", axis: "elbow",    enabled: false, min: 350, max: 650, center: 485 },
+        right_hand:          { id: 17, side: "right", axis: "gripper",  enabled: true,  min: 400, max: 900, center: 503 },
+      }
+    };
+    let armConfig = DEFAULT_ARM_CONFIG;
+    let JOINT_DEFS = [];
+    const CTRL_JOINTS = { left: {}, right: {} };
+
+    function applyArmConfig(cfg) {
+      armConfig = cfg && cfg.joints ? cfg : DEFAULT_ARM_CONFIG;
+      const joints = armConfig.joints;
+      const labelFor = (key, j) => {
+        if (j.axis === "sideways") return "Shoulder Side";
+        if (j.axis === "forward") return "Shoulder Fwd/Back";
+        if (j.axis === "elbow") return "Elbow (disabled)";
+        if (j.axis === "gripper") return j.enabled === false ? "Hand (disabled)" : "Hand / Gripper";
+        return key;
+      };
+      JOINT_DEFS = Object.entries(joints).map(([key, j]) => ({
+        key,
+        label: labelFor(key, j),
+        id: j.id,
+        side: j.side || (key.startsWith("left") ? "left" : "right"),
+        axis: j.axis || "",
+        enabled: j.enabled !== false,
+        min: j.min ?? 100,
+        max: j.max ?? 900,
+        value: j.center ?? 500,
+        pos_dir: j.pos_dir ?? 1,
+        rot_dir: j.rot_dir ?? 1,
+      }));
+
+      for (const side of ["left", "right"]) {
+        const sideJ = joints[`${side}_shoulder_side`];
+        const fwdJ = joints[`${side}_shoulder_fwd`];
+        const gripJ = joints[`${side}_hand`];
+        CTRL_JOINTS[side] = {
+          sideKey: `${side}_shoulder_side`,
+          fwdKey: `${side}_shoulder_fwd`,
+          gripKey: `${side}_hand`,
+          sideId: sideJ?.id, sideMin: sideJ?.min ?? 100, sideMax: sideJ?.max ?? 900,
+          sidePosAxis: sideJ?.pos_axis || "dx",
+          sidePosDir: sideJ?.pos_dir ?? 1, sideRotDir: sideJ?.rot_dir ?? 1, sideEnabled: sideJ?.enabled !== false,
+          fwdId: fwdJ?.id, fwdMin: fwdJ?.min ?? 100, fwdMax: fwdJ?.max ?? 900,
+          fwdPosAxis: fwdJ?.pos_axis || "dy",
+          fwdPosDir: fwdJ?.pos_dir ?? 1, fwdRotDir: fwdJ?.rot_dir ?? 1, fwdEnabled: fwdJ?.enabled !== false,
+          gripper: gripJ?.id, gripMin: gripJ?.min ?? 100, gripMax: gripJ?.max ?? 900, gripEnabled: gripJ?.enabled !== false,
+        };
+      }
+      buildJointSliders();
+    }
+
+    async function loadArmConfig() {
+      try {
+        const res = await fetch(`./arm_config.json?t=${Date.now()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cfg = await res.json();
+        applyArmConfig(cfg);
+        handStatusText.textContent = "Loaded arm_config.json";
+      } catch (_) {
+        applyArmConfig(DEFAULT_ARM_CONFIG);
+      }
+    }
+
+    const jointControls = {};
+    let lastSentTime = 0;
+    let pendingTimer = null;
+
+    let lastHandSendTime = 0;
+    let pendingHandTimer = null;
+    const pendingHandPayload = {};
+
+    let xrSession = null;
+    let xrSpace = null;
+    let xrViewerSpace = null;
+    let questOn = false;
+    let refYaw = null;
+    let refPitch = null;
+    let lastXrSend = 0;
+
+    // Quest Arms controller state
+    let questArmsOn = false;
+    let lastArmSend = 0;
+    // Per-hand reference orientation & base servo pulses captured when trigger is held
+    const ctrlRef = { left: null, right: null };
+    const ctrlBase = { left: null, right: null };
+    // Per-hand last gripper value sent (avoid redundant sends)
+    const ctrlLastGrip = { left: -1, right: -1 };
+    const prevTrigDown = { left: false, right: false };
+
+    // Left-hand joystick movement state (watchtowerlite actions)
+    let leftStickAction = "stand";
+    let lastStickSend = 0;
+
+    const BODY_ACTION_GROUPS = [
+      {
+        title: "Move",
+        items: [
+          ["▲ FW", "go_forward"], ["◄ LEFT", "left_move_fast"], ["STOP", "stand"],
+          ["RIGHT ►", "right_move_fast"], ["▼ BACK", "back_fast"]
+        ]
+      },
+      {
+        title: "Turn & Steer",
+        items: [
+          ["Turn Left", "turn_left"], ["Turn Right", "turn_right"],
+          ["March", "stepping"], ["Stand Slow", "stand_slow"]
+        ]
+      },
+      {
+        title: "Combat & Kicks",
+        items: [
+          ["Left Kick", "left_shot_fast"], ["Right Kick", "right_shot_fast"],
+          ["L Side Kick", "left_kick"], ["R Side Kick", "right_kick"],
+          ["Left Hook", "left_uppercut"], ["Right Hook", "right_uppercut"],
+          ["Wing Chun", "wing_chun"]
+        ]
+      },
+      {
+        title: "Performances & Fitness",
+        items: [
+          ["Push-ups", "push_ups"], ["Sit-ups", "sit_ups"], ["Squat", "squat"],
+          ["Wave", "wave"], ["Bow", "bow"], ["Jugong", "jugong"],
+          ["Celebrate", "chest"], ["Twist Waist", "twist"], ["Weightlifting", "weightlifting"]
+        ]
+      },
+      {
+        title: "Recovery",
+        items: [
+          ["Get Up Front", "stand_up_front"], ["Get Up Back", "stand_up_back"]
+        ]
+      }
+    ];
+
+    // 14 buttons shown beside the video feed in XR mode (2 cols x 7 rows)
+    const XR_PANEL_ACTIONS = [
+      { label: "STOP", action: "stand", color: "#b62324" },
+      { label: "FW ▲", action: "go_forward", color: "#1f6feb" },
+      { label: "LEFT ◄", action: "left_move_fast", color: "#2d333b" },
+      { label: "RIGHT ►", action: "right_move_fast", color: "#2d333b" },
+      { label: "BACK ▼", action: "back_fast", color: "#2d333b" },
+      { label: "March", action: "stepping", color: "#2d333b" },
+      { label: "Turn L", action: "turn_left", color: "#2d333b" },
+      { label: "Turn R", action: "turn_right", color: "#2d333b" },
+      { label: "Squat", action: "squat", color: "#238636" },
+      { label: "Get Up F", action: "stand_up_front", color: "#9e6a03" },
+      { label: "Get Up B", action: "stand_up_back", color: "#9e6a03" },
+    ];
+    const XR_PANEL_RECT = { x0: 0.72, x1: 1.42, y0: -0.45, y1: 0.45, z: -2.2 };
+    const XR_DEBUG_RECT = { x0: -1.42, x1: -0.72, y0: -0.45, y1: 0.45, z: -2.2 };
+
+    // WebGL scene resources for VR view
+    let xrGl = null;
+    let gridProg = null;
+    let gridBuf = null;
+    let gridVertCount = 0;
+    let camProg = null;
+    let camQuadBuf = null;
+    let camTex = null;
+    let panelQuadBuf = null;
+    let panelTex = null;
+    let panelCanvas = null;
+    let panelCtx = null;
+    let debugQuadBuf = null;
+    let debugTex = null;
+    let debugCanvas = null;
+    let debugCtx = null;
+    let lastDebugDraw = 0;
+    const xrDebug = {
+      mode: "position",
+      pan: 1500,
+      tilt: 1500,
+      dYaw: 0,
+      dPitch: 0,
+      left: { trig: false, close: false, open: false, ax: 0, ay: 0, d0: 0, d1: 0, d2: 0 },
+      right: { trig: false, close: false, open: false, ax: 0, ay: 0, d0: 0, d1: 0, d2: 0 },
+    };
+    let panelDirty = true;
+    let hoveredPanelIdx = -1;
+    let panelCursor = null;
+    let lastBodyAction = "Ready";
+
+    function baseUrl() {
+      return `http://${piIpEl.value.trim()}:${piPortEl.value.trim()}`;
+    }
+
+    function sendBodyAction(actionName) {
+      const ip = piIpEl.value.trim();
+      const port = actionPortEl.value.trim() || "8082";
+      const url = `http://${ip}:${port}/action/${actionName}`;
+      lastBodyAction = `Sending: ${actionName}`;
+      bodyStatusText.textContent = lastBodyAction;
+      panelDirty = true;
+
+      fetch(url, { mode: "no-cors" })
+        .then(() => {
+          lastBodyAction = `Executed: ${actionName}`;
+          bodyStatusText.textContent = lastBodyAction;
+          panelDirty = true;
+        })
+        .catch(err => {
+          lastBodyAction = `Error: ${actionName}`;
+          bodyStatusText.textContent = `Error sending ${actionName}: ${err.message}`;
+          panelDirty = true;
+        });
+    }
+
+    function buildBodyActionUI() {
+      const host = document.getElementById("bodyActionsHost");
+      for (const group of BODY_ACTION_GROUPS) {
+        const title = document.createElement("div");
+        title.className = "meta";
+        title.style.margin = "10px 0 6px";
+        title.style.fontWeight = "600";
+        title.textContent = group.title;
+        host.appendChild(title);
+
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.marginBottom = "6px";
+        for (const [label, action] of group.items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = action === "stand" ? "quest-on" : "secondary";
+          btn.textContent = label;
+          btn.onclick = () => sendBodyAction(action);
+          row.appendChild(btn);
+        }
+        host.appendChild(row);
+      }
+    }
+
+    function updateLabels() {
+      panVal.textContent = panSlider.value;
+      tiltVal.textContent = tiltSlider.value;
+    }
+
+    function buildJointSliders() {
+      const leftHost = document.getElementById("leftJoints");
+      const rightHost = document.getElementById("rightJoints");
+      leftHost.innerHTML = "";
+      rightHost.innerHTML = "";
+
+      for (const j of JOINT_DEFS) {
+        const wrap = document.createElement("div");
+        wrap.className = "slider-item";
+
+        const label = document.createElement("label");
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = `ID ${j.id} — ${j.label}`;
+
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "unprobed";
+        titleSpan.appendChild(badge);
+
+        const valSpan = document.createElement("span");
+        valSpan.textContent = String(j.value);
+
+        label.appendChild(titleSpan);
+        label.appendChild(valSpan);
+
+        const slider = document.createElement("input");
+        slider.type = "range";
+        slider.min = String(j.min);
+        slider.max = String(j.max);
+        slider.step = "1";
+        slider.value = String(j.value);
+
+        slider.addEventListener("input", () => {
+          valSpan.textContent = slider.value;
+          scheduleHandSend(j.key, Number(slider.value));
+        });
+
+        wrap.appendChild(label);
+        wrap.appendChild(slider);
+        (j.side === "left" ? leftHost : rightHost).appendChild(wrap);
+
+        jointControls[j.key] = { slider, valSpan, badge };
+      }
+    }
+
+    function applyHandState(handsData) {
+      if (!handsData || !handsData.joints) return;
+      for (const [key, info] of Object.entries(handsData.joints)) {
+        const ctrl = jointControls[key];
+        if (!ctrl) continue;
+        if (typeof info.min === "number") ctrl.slider.min = String(info.min);
+        if (typeof info.max === "number") ctrl.slider.max = String(info.max);
+        if (typeof info.target === "number") {
+          const rounded = Math.round(info.target);
+          ctrl.slider.value = String(rounded);
+          ctrl.valSpan.textContent = String(rounded);
+        }
+        ctrl.badge.textContent = info.available ? "online" : "offline";
+        ctrl.badge.classList.toggle("online", Boolean(info.available));
+      }
+      if (Array.isArray(handsData.available_ids)) {
+        handStatusText.textContent = handsData.available_ids.length
+          ? `Online IDs: ${handsData.available_ids.join(", ")}`
+          : "No upper-body bus IDs probed yet";
+      }
+    }
+
+    async function postHead(payload) {
+      try {
+        const res = await fetch(`${baseUrl()}/head`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        statusText.textContent = `Pan ${data.target_pan} | Tilt ${data.target_tilt}`;
+        return data;
+      } catch (err) {
+        statusText.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    async function postHand(payload, syncSliders = false) {
+      try {
+        const res = await fetch(`${baseUrl()}/hand`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (syncSliders) applyHandState(data);
+        return data;
+      } catch (err) {
+        handStatusText.textContent = `Hand error: ${err.message}`;
+      }
+    }
+
+    function scheduleSend() {
+      updateLabels();
+      const now = performance.now();
+      const elapsed = now - lastSentTime;
+      const sendNow = () => {
+        lastSentTime = performance.now();
+        pendingTimer = null;
+        postHead({
+          pan: Number(panSlider.value),
+          tilt: Number(tiltSlider.value)
+        });
+      };
+
+      if (elapsed >= 40) {
+        sendNow();
+      } else if (!pendingTimer) {
+        pendingTimer = setTimeout(sendNow, 40 - elapsed);
+      }
+    }
+
+    function scheduleHandSend(key, value) {
+      pendingHandPayload[key] = value;
+      const now = performance.now();
+      const elapsed = now - lastHandSendTime;
+
+      const flushNow = () => {
+        lastHandSendTime = performance.now();
+        pendingHandTimer = null;
+        const body = { ...pendingHandPayload };
+        for (const k of Object.keys(pendingHandPayload)) {
+          delete pendingHandPayload[k];
+        }
+        postHand(body, false);
+      };
+
+      if (elapsed >= 40) {
+        flushNow();
+      } else if (!pendingHandTimer) {
+        pendingHandTimer = setTimeout(flushNow, 40 - elapsed);
+      }
+    }
+
+    async function centerHead() {
+      refYaw = null;
+      refPitch = null;
+      const data = await postHead({ center: true });
+      if (data) {
+        panSlider.value = Math.round(data.target_pan);
+        tiltSlider.value = Math.round(data.target_tilt);
+        updateLabels();
+      }
+    }
+
+    async function centerHands() {
+      const data = await postHand({ center: true, duration: 500 }, true);
+      if (data) handStatusText.textContent = "Centered arms/hands";
+    }
+
+    async function runAction(action) {
+      const data = await postHand({ action }, false);
+      if (data) handStatusText.textContent = `Action: ${action}`;
+    }
+
+    async function setTorque(enable) {
+      const data = await postHand({ torque: enable }, true);
+      if (data) handStatusText.textContent = enable ? "Torque enabled" : "Torque released (safe to move by hand)";
+    }
+
+    async function sendDirectServo() {
+      const id = Number(document.getElementById("directId").value);
+      const pulse = Number(document.getElementById("directPulse").value);
+      const duration = Number(document.getElementById("directDur").value);
+      const data = await postHand({ id, pulse, duration }, true);
+      if (data) handStatusText.textContent = `Sent ID ${id} -> ${pulse} (${duration} ms)`;
+    }
+
+    async function scanServos() {
+      handStatusText.textContent = "Scanning bus IDs 1-24...";
+      try {
+        const res = await fetch(`${baseUrl()}/hand/scan`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = data.servos || [];
+        scanOutput.style.display = "block";
+        if (!list.length) {
+          scanOutput.textContent = "No bus servos responded.";
+          handStatusText.textContent = "Scan complete: 0 found";
+          return;
+        }
+        scanOutput.textContent = list
+          .map(s => `ID ${String(s.id).padStart(2, " ")} | ${s.name || "unknown"} | pulse=${s.pulse} | limits=${JSON.stringify(s.limits)}`)
+          .join("\n");
+        handStatusText.textContent = `Scan found ${list.length} bus servo(s)`;
+      } catch (err) {
+        handStatusText.textContent = `Scan failed: ${err.message}`;
+      }
+    }
+
+    async function syncFromPi() {
+      try {
+        const res = await fetch(`${baseUrl()}/status`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        panSlider.value = Math.round(data.target_pan);
+        tiltSlider.value = Math.round(data.target_tilt);
+        updateLabels();
+        statusText.textContent = `Synced: Pan ${data.target_pan} | Tilt ${data.target_tilt}`;
+        if (data.hands) applyHandState(data.hands);
+      } catch (err) {
+        statusText.textContent = `Sync failed: ${err.message}`;
+      }
+    }
+
+    function nudge(dPan, dTilt) {
+      panSlider.value = Math.max(800, Math.min(2200, Number(panSlider.value) + dPan));
+      tiltSlider.value = Math.max(1000, Math.min(2000, Number(tiltSlider.value) + dTilt));
+      scheduleSend();
+    }
+
+    function loadCam() {
+      const raw = camUrlEl.value.trim();
+      camImg.src = raw || `http://${piIpEl.value.trim()}:8081/`;
+    }
+
+    function yawPitchFromQuat(q) {
+      const sinp = 2 * (q.w * q.x - q.y * q.z);
+      const pitch = Math.abs(sinp) >= 1 ? Math.sign(sinp) * (Math.PI / 2) : Math.asin(sinp);
+      const siny = 2 * (q.w * q.y + q.x * q.z);
+      const cosy = 1 - 2 * (q.x * q.x + q.y * q.y);
+      return { yaw: Math.atan2(siny, cosy), pitch };
+    }
+
+    // Extract yaw, pitch, roll (Euler ZYX) from quaternion
+    function eulerFromQuat(q) {
+      const sinp = 2 * (q.w * q.x - q.y * q.z);
+      const pitch = Math.abs(sinp) >= 1 ? Math.sign(sinp) * (Math.PI / 2) : Math.asin(sinp);
+      const siny = 2 * (q.w * q.y + q.x * q.z);
+      const cosy = 1 - 2 * (q.x * q.x + q.y * q.y);
+      const yaw = Math.atan2(siny, cosy);
+      const sinr = 2 * (q.w * q.z + q.x * q.y);
+      const cosr = 1 - 2 * (q.y * q.y + q.z * q.z);
+      const roll = Math.atan2(sinr, cosr);
+      return { yaw, pitch, roll };
+    }
+
+    function clampVal(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    function applyDeadzone(deg, dz) {
+      if (Math.abs(deg) < dz) return 0;
+      return deg - Math.sign(deg) * dz;
+    }
+
+    function updatePanelHover(frame) {
+      let nextHover = -1;
+      let nextCursor = null;
+
+      if (xrSession && xrViewerSpace) {
+        for (const src of xrSession.inputSources) {
+          if (!src.targetRaySpace) continue;
+          const rayPose = frame.getPose(src.targetRaySpace, xrViewerSpace);
+          if (!rayPose) continue;
+          const m = rayPose.transform.matrix;
+          const ox = m[12], oy = m[13], oz = m[14];
+          const dx = -m[8], dy = -m[9], dz = -m[10];
+          if (dz >= -0.01) continue;
+          const tHit = (XR_PANEL_RECT.z - oz) / dz;
+          if (tHit <= 0) continue;
+          const hx = ox + tHit * dx;
+          const hy = oy + tHit * dy;
+          const u = (hx - XR_PANEL_RECT.x0) / (XR_PANEL_RECT.x1 - XR_PANEL_RECT.x0);
+          const v = (XR_PANEL_RECT.y1 - hy) / (XR_PANEL_RECT.y1 - XR_PANEL_RECT.y0);
+          if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+            nextCursor = { u, v };
+            const cols = 2, rows = Math.ceil(XR_PANEL_ACTIONS.length / cols);
+            // Top header takes 8% of panel height, bottom status takes 10%
+            if (v >= 0.08 && v <= 0.90) {
+              const col = Math.min(cols - 1, Math.floor(u * cols));
+              const row = Math.min(rows - 1, Math.floor(((v - 0.08) / 0.82) * rows));
+              const idx = row * cols + col;
+              if (idx >= 0 && idx < XR_PANEL_ACTIONS.length) nextHover = idx;
+            }
+            break;
+          }
+        }
+      }
+
+      if (nextHover !== hoveredPanelIdx || Boolean(nextCursor) !== Boolean(panelCursor) ||
+          (nextCursor && panelCursor && (Math.abs(nextCursor.u - panelCursor.u) > 0.01 || Math.abs(nextCursor.v - panelCursor.v) > 0.01))) {
+        hoveredPanelIdx = nextHover;
+        panelCursor = nextCursor;
+        panelDirty = true;
+      }
+    }
+
+    function processLeftJoystick(t, buttons, axes) {
+      if (!axes || axes.length < 4) return;
+      const ax = axes[2]; // -1 left, +1 right
+      const ay = axes[3]; // -1 forward, +1 back
+      const dz = 0.45;
+      let nextAction = "stand";
+      if (Math.abs(ax) > dz || Math.abs(ay) > dz) {
+        if (Math.abs(ay) >= Math.abs(ax)) {
+          nextAction = ay < -dz ? "go_forward" : "back_fast";
+        } else {
+          nextAction = ax < -dz ? "left_move_fast" : "right_move_fast";
+        }
+      }
+
+      if (nextAction === "stand") {
+        if (leftStickAction !== "stand") {
+          leftStickAction = "stand";
+          lastStickSend = t;
+          sendBodyAction("stand");
+        }
+      } else if (nextAction !== leftStickAction || t - lastStickSend >= 800) {
+        leftStickAction = nextAction;
+        lastStickSend = t;
+        sendBodyAction(nextAction);
+      }
+    }
+
+    function processControllers(t, frame) {
+      if (!xrSession || !xrSpace) return;
+      updatePanelHover(frame);
+
+      const armTick = questArmsOn && (t - lastArmSend >= 50);
+      const shoulderScale = Math.max(1, Number(document.getElementById("armShoulderScale").value) || 6);
+      const elbowScale = Math.max(1, Number(document.getElementById("armElbowScale").value) || 5);
+      const dz = Math.max(0, Number(document.getElementById("armDeadzone").value) || 3);
+      const payload = {};
+
+      for (const src of xrSession.inputSources) {
+        const hand = src.handedness;
+        const buttons = src.gamepad ? src.gamepad.buttons : [];
+        const axes = src.gamepad ? src.gamepad.axes : [];
+
+        // Left-hand thumbstick controls forward / back / left / right walking
+        if (hand === "left") {
+          processLeftJoystick(t, buttons, axes);
+        }
+
+        const trigBtn = buttons[0];
+        const triggerHeld = Boolean(trigBtn && (trigBtn.pressed || trigBtn.value > 0.5));
+        const trigRising = triggerHeld && !prevTrigDown[hand];
+        prevTrigDown[hand] = triggerHeld;
+
+        const closeHeldRaw = Boolean(buttons[4] && (buttons[4].pressed || buttons[4].value > 0.5));
+        const openHeldRaw = Boolean(buttons[5] && (buttons[5].pressed || buttons[5].value > 0.5));
+        if (xrDebug[hand]) {
+          xrDebug[hand].trig = triggerHeld;
+          xrDebug[hand].close = closeHeldRaw;
+          xrDebug[hand].open = openHeldRaw;
+          xrDebug[hand].ax = axes.length >= 4 ? axes[2] : 0;
+          xrDebug[hand].ay = axes.length >= 4 ? axes[3] : 0;
+        }
+
+        // If pointing at an XR action button, Trigger clicks it instead of moving the arm
+        if (hoveredPanelIdx >= 0 && trigRising) {
+          sendBodyAction(XR_PANEL_ACTIONS[hoveredPanelIdx].action);
+          ctrlRef[hand] = null;
+          ctrlBase[hand] = null;
+          continue;
+        }
+
+        if (!armTick || !src.gripSpace) continue;
+        const joints = CTRL_JOINTS[hand];
+        if (!joints) continue;
+
+        // Progressive hand gripper via A/X (buttons[4] = close) and B/Y (buttons[5] = open)
+        if (joints.gripEnabled && joints.gripper) {
+          const closeHeld = Boolean(buttons[4] && (buttons[4].pressed || buttons[4].value > 0.5));
+          const openHeld = Boolean(buttons[5] && (buttons[5].pressed || buttons[5].value > 0.5));
+          if (closeHeld !== openHeld) {
+            const gCtrl = jointControls[joints.gripKey];
+            const curGrip = Number(gCtrl ? gCtrl.slider.value : (ctrlLastGrip[hand] >= 0 ? ctrlLastGrip[hand] : 500));
+            const step = closeHeld ? 12 : -12;
+            const nextGrip = clampVal(Math.round(curGrip + step), joints.gripMin, joints.gripMax);
+            if (nextGrip !== curGrip) {
+              ctrlLastGrip[hand] = nextGrip;
+              payload[joints.gripper] = nextGrip;
+              if (gCtrl) { gCtrl.slider.value = nextGrip; gCtrl.valSpan.textContent = nextGrip; }
+            }
+          }
+        }
+
+        if (!triggerHeld || hoveredPanelIdx >= 0) {
+          ctrlRef[hand] = null;
+          ctrlBase[hand] = null;
+          continue;
+        }
+
+        const armMode = document.getElementById("armControlMode").value;
+        xrDebug.mode = armMode;
+        const refSpace = (armMode === "position" && xrViewerSpace) ? xrViewerSpace : xrSpace;
+        const gripPose = frame.getPose(src.gripSpace, refSpace);
+        if (!gripPose) continue;
+
+        let sidePulse = null, fwdPulse = null;
+
+        if (armMode === "position") {
+          const p = gripPose.transform.position;
+          if (!ctrlRef[hand] || ctrlRef[hand].mode !== "position") {
+            ctrlRef[hand] = { mode: "position", x: p.x, y: p.y, z: p.z };
+            ctrlBase[hand] = {
+              side: Number(jointControls[joints.sideKey]?.slider.value ?? 500),
+              fwd: Number(jointControls[joints.fwdKey]?.slider.value ?? 500),
+            };
+            continue;
+          }
+          const posScale = Math.max(200, Number(document.getElementById("armPosScale").value) || 1200);
+          const posDz = 0.015;
+          const posDeltas = {
+            dx: applyDeadzone(p.x - ctrlRef[hand].x, posDz),
+            dy: applyDeadzone(p.y - ctrlRef[hand].y, posDz),
+            dz: applyDeadzone(p.z - ctrlRef[hand].z, posDz),
+          };
+          if (xrDebug[hand]) {
+            xrDebug[hand].d0 = p.x - ctrlRef[hand].x;
+            xrDebug[hand].d1 = p.y - ctrlRef[hand].y;
+            xrDebug[hand].d2 = p.z - ctrlRef[hand].z;
+          }
+          const base = ctrlBase[hand];
+          if (joints.sideEnabled && joints.sideId) {
+            const dSide = posDeltas[joints.sidePosAxis] ?? posDeltas.dx;
+            sidePulse = clampVal(Math.round(base.side + joints.sidePosDir * dSide * posScale), joints.sideMin, joints.sideMax);
+          }
+          if (joints.fwdEnabled && joints.fwdId) {
+            const dFwd = posDeltas[joints.fwdPosAxis] ?? posDeltas.dy;
+            fwdPulse = clampVal(Math.round(base.fwd + joints.fwdPosDir * dFwd * posScale), joints.fwdMin, joints.fwdMax);
+          }
+        } else {
+          const q = gripPose.transform.orientation;
+          const { yaw, pitch, roll } = eulerFromQuat(q);
+
+          if (!ctrlRef[hand] || ctrlRef[hand].mode !== "rotation") {
+            ctrlRef[hand] = { mode: "rotation", yaw, pitch, roll };
+            ctrlBase[hand] = {
+              side: Number(jointControls[joints.sideKey]?.slider.value ?? 500),
+              fwd: Number(jointControls[joints.fwdKey]?.slider.value ?? 500),
+            };
+            continue;
+          }
+
+          const dYaw = (yaw - ctrlRef[hand].yaw) * 180 / Math.PI;
+          const dPitch = (pitch - ctrlRef[hand].pitch) * 180 / Math.PI;
+          const dRoll = (roll - ctrlRef[hand].roll) * 180 / Math.PI;
+          if (xrDebug[hand]) {
+            xrDebug[hand].d0 = dPitch;
+            xrDebug[hand].d1 = dYaw;
+            xrDebug[hand].d2 = dRoll;
+          }
+
+          const base = ctrlBase[hand];
+          if (joints.sideEnabled && joints.sideId) {
+            sidePulse = clampVal(Math.round(base.side + joints.sideRotDir * applyDeadzone(dYaw, dz) * shoulderScale), joints.sideMin, joints.sideMax);
+          }
+          if (joints.fwdEnabled && joints.fwdId) {
+            fwdPulse = clampVal(Math.round(base.fwd + joints.fwdRotDir * applyDeadzone(dPitch, dz) * shoulderScale), joints.fwdMin, joints.fwdMax);
+          }
+        }
+
+        if (sidePulse !== null) {
+          payload[joints.sideId] = sidePulse;
+          const ctrl = jointControls[joints.sideKey];
+          if (ctrl) { ctrl.slider.value = sidePulse; ctrl.valSpan.textContent = sidePulse; }
+        }
+        if (fwdPulse !== null) {
+          payload[joints.fwdId] = fwdPulse;
+          const ctrl = jointControls[joints.fwdKey];
+          if (ctrl) { ctrl.slider.value = fwdPulse; ctrl.valSpan.textContent = fwdPulse; }
+        }
+      }
+
+      if (Object.keys(payload).length > 0) {
+        lastArmSend = t;
+        postHand({ servos: Object.fromEntries(Object.entries(payload).map(([k, v]) => [String(k), v])) }, false);
+      }
+    }
+
+    function setQuestArms(enabled) {
+      const btn = document.getElementById("xrArmsBtn");
+      const status = document.getElementById("questArmsStatus");
+      questArmsOn = enabled;
+      ctrlRef.left = null; ctrlRef.right = null;
+      ctrlBase.left = null; ctrlBase.right = null;
+      ctrlLastGrip.left = -1; ctrlLastGrip.right = -1;
+      if (!enabled) {
+        btn.textContent = "Quest Arms: OFF";
+        btn.classList.remove("quest-on");
+        status.textContent = "Arms tracking OFF";
+        return;
+      }
+      btn.textContent = "Quest Arms: ON";
+      btn.classList.add("quest-on");
+      status.textContent = "Hold Trigger to move arms | Hold A/X = close, B/Y = open";
+    }
+
+    function toggleQuestArms() {
+      setQuestArms(!questArmsOn);
+    }
+
+    function compileShader(gl, type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(sh) || "Shader compile error");
+      }
+      return sh;
+    }
+
+    function linkProgram(gl, vsSrc, fsSrc) {
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compileShader(gl, gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compileShader(gl, gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) || "Program link error");
+      }
+      return prog;
+    }
+
+    function initXrScene(gl) {
+      gridProg = linkProgram(
+        gl,
+        `
+        attribute vec3 aPos;
+        attribute vec3 aCol;
+        uniform mat4 uProj;
+        uniform mat4 uView;
+        varying vec3 vCol;
+        void main() {
+          vCol = aCol;
+          gl_Position = uProj * uView * vec4(aPos, 1.0);
+        }
+        `,
+        `
+        precision mediump float;
+        varying vec3 vCol;
+        void main() {
+          gl_FragColor = vec4(vCol, 1.0);
+        }
+        `
+      );
+
+      const verts = [];
+      const yFloor = -1.2;
+      for (let i = -8; i <= 8; i++) {
+        const isAxis = i === 0;
+        const c = isAxis ? [0.25, 0.75, 1.0] : [0.22, 0.28, 0.36];
+        verts.push(i * 0.5, yFloor, -8.0, ...c, i * 0.5, yFloor, 4.0, ...c);
+        verts.push(-4.0, yFloor, i * 0.5, ...c, 4.0, yFloor, i * 0.5, ...c);
+      }
+      verts.push(-0.35, 0.0, -2.5, 0.2, 0.9, 0.4, 0.35, 0.0, -2.5, 0.2, 0.9, 0.4);
+      verts.push(0.0, -0.35, -2.5, 0.2, 0.9, 0.4, 0.0, 0.35, -2.5, 0.2, 0.9, 0.4);
+
+      gridVertCount = verts.length / 6;
+      gridBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+
+      camProg = linkProgram(
+        gl,
+        `
+        attribute vec3 aPos;
+        attribute vec2 aUv;
+        uniform mat4 uProj;
+        uniform mat4 uView;
+        varying vec2 vUv;
+        void main() {
+          vUv = aUv;
+          gl_Position = uProj * uView * vec4(aPos, 1.0);
+        }
+        `,
+        `
+        precision mediump float;
+        uniform sampler2D uTex;
+        varying vec2 vUv;
+        void main() {
+          gl_FragColor = texture2D(uTex, vUv);
+        }
+        `
+      );
+
+      // Video quad centered between left debug panel and right action panel
+      const x0 = -0.66, x1 = 0.66, y0 = -0.37, y1 = 0.37, z = -2.2;
+      const quad = new Float32Array([
+        x0, y0, z, 0, 1,
+        x1, y0, z, 1, 1,
+        x0, y1, z, 0, 0,
+        x0, y1, z, 0, 0,
+        x1, y0, z, 1, 1,
+        x1, y1, z, 1, 0,
+      ]);
+      camQuadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, camQuadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+      camTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, camTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([25, 35, 50, 255]));
+
+      const makePanelResources = (rect, wPx, hPx) => {
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+          rect.x0, rect.y0, rect.z, 0, 1,
+          rect.x1, rect.y0, rect.z, 1, 1,
+          rect.x0, rect.y1, rect.z, 0, 0,
+          rect.x0, rect.y1, rect.z, 0, 0,
+          rect.x1, rect.y0, rect.z, 1, 1,
+          rect.x1, rect.y1, rect.z, 1, 0,
+        ]), gl.STATIC_DRAW);
+        const cvs = document.createElement("canvas");
+        cvs.width = wPx;
+        cvs.height = hPx;
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        return { buf, cvs, ctx: cvs.getContext("2d"), tex };
+      };
+
+      const rightPanel = makePanelResources(XR_PANEL_RECT, 512, 576);
+      panelQuadBuf = rightPanel.buf;
+      panelCanvas = rightPanel.cvs;
+      panelCtx = rightPanel.ctx;
+      panelTex = rightPanel.tex;
+      panelDirty = true;
+
+      const leftPanel = makePanelResources(XR_DEBUG_RECT, 512, 576);
+      debugQuadBuf = leftPanel.buf;
+      debugCanvas = leftPanel.cvs;
+      debugCtx = leftPanel.ctx;
+      debugTex = leftPanel.tex;
+      lastDebugDraw = 0;
+    }
+
+    function drawXrDebugCanvas() {
+      if (!debugCtx || !debugCanvas) return;
+      const W = debugCanvas.width, H = debugCanvas.height;
+      const ctx = debugCtx;
+
+      ctx.fillStyle = "rgba(18, 22, 28, 0.90)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = "#30363d";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, W - 4, H - 4);
+
+      ctx.fillStyle = "#58a6ff";
+      ctx.font = "bold 22px system-ui, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(`Control Inputs [${xrDebug.mode}]`, 18, 14);
+
+      const sv = (k) => jointControls[k] ? jointControls[k].slider.value : "?";
+      const isPos = xrDebug.mode === "position";
+      const fmtDelta = (d) => isPos
+        ? `dx:${d.d0.toFixed(2)}m dy:${d.d1.toFixed(2)}m dz:${d.d2.toFixed(2)}m`
+        : `dP:${d.d0.toFixed(0)}° dY:${d.d1.toFixed(0)}° dR:${d.d2.toFixed(0)}°`;
+
+      const lines = [
+        { text: `HEAD: Pan=${xrDebug.pan} Tilt=${xrDebug.tilt}`, col: "#e6edf3" },
+        { text: `  dYaw=${xrDebug.dYaw.toFixed(1)}°  dPitch=${xrDebug.dPitch.toFixed(1)}°`, col: "#8b949e" },
+        { text: "", col: "#8b949e" },
+        { text: `LEFT CTRL  Trig:${xrDebug.left.trig ? "ON" : "off"}  A/X:${xrDebug.left.close ? "1" : "0"} B/Y:${xrDebug.left.open ? "1" : "0"}`, col: "#7ee787" },
+        { text: `  L-Stick: (${xrDebug.left.ax.toFixed(2)}, ${xrDebug.left.ay.toFixed(2)}) -> ${leftStickAction}`, col: "#c9d1d9" },
+        { text: `  ${fmtDelta(xrDebug.left)}`, col: "#c9d1d9" },
+        { text: `  ID7(side)=${sv("left_shoulder_side")} ID8(fwd)=${sv("left_shoulder_fwd")}`, col: "#a5d6ff" },
+        { text: `  ID6(elbow)=off ID18(hand)=${sv("left_hand")}`, col: "#8b949e" },
+        { text: "", col: "#8b949e" },
+        { text: `RIGHT CTRL Trig:${xrDebug.right.trig ? "ON" : "off"}  A:${xrDebug.right.close ? "1" : "0"} B:${xrDebug.right.open ? "1" : "0"}`, col: "#ffa657" },
+        { text: `  R-Stick: (${xrDebug.right.ax.toFixed(2)}, ${xrDebug.right.ay.toFixed(2)})`, col: "#c9d1d9" },
+        { text: `  ${fmtDelta(xrDebug.right)}`, col: "#c9d1d9" },
+        { text: `  ID15(side)=${sv("right_shoulder_side")} ID16(fwd)=${sv("right_shoulder_fwd")}`, col: "#a5d6ff" },
+        { text: `  ID14(elbow)=off ID17(hand)=${sv("right_hand")}`, col: "#a5d6ff" },
+      ];
+
+      ctx.font = "19px monospace";
+      let y = 58;
+      for (const line of lines) {
+        if (line.text) {
+          ctx.fillStyle = line.col;
+          ctx.fillText(line.text, 18, y);
+        }
+        y += 33;
+      }
+    }
+
+    function drawXrPanelCanvas() {
+      if (!panelCtx || !panelCanvas) return;
+      const W = panelCanvas.width, H = panelCanvas.height;
+      const ctx = panelCtx;
+
+      ctx.fillStyle = "rgba(18, 22, 28, 0.90)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = "#30363d";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, W - 4, H - 4);
+
+      ctx.fillStyle = "#58a6ff";
+      ctx.font = "bold 22px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("TonyPi Actions (Point + Trigger)", W / 2, H * 0.04);
+
+      const cols = 2, rows = Math.ceil(XR_PANEL_ACTIONS.length / 2);
+      const pad = 10;
+      const topY = H * 0.08, gridH = H * 0.82;
+      const cellW = (W - pad * (cols + 1)) / cols;
+      const cellH = (gridH - pad * (rows + 1)) / rows;
+
+      XR_PANEL_ACTIONS.forEach((item, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = pad + col * (cellW + pad);
+        const y = topY + pad + row * (cellH + pad);
+        const hovered = idx === hoveredPanelIdx;
+
+        ctx.fillStyle = hovered ? "#388bfd" : item.color;
+        ctx.fillRect(x, y, cellW, cellH);
+        ctx.strokeStyle = hovered ? "#ffffff" : "#444c56";
+        ctx.lineWidth = hovered ? 3 : 1.5;
+        ctx.strokeRect(x, y, cellW, cellH);
+
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 21px system-ui, sans-serif";
+        ctx.fillText(item.label, x + cellW / 2, y + cellH / 2);
+      });
+
+      ctx.fillStyle = "#8b949e";
+      ctx.font = "18px monospace";
+      ctx.fillText(`L-Stick: ${leftStickAction} | ${lastBodyAction}`, W / 2, H * 0.95);
+
+      if (panelCursor) {
+        const cx = panelCursor.u * W;
+        const cy = panelCursor.v * H;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+        ctx.fillStyle = "#00f0ff";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#000000";
+        ctx.stroke();
+      }
+      panelDirty = false;
+    }
+
+    const HEAD_LOCKED_VIEW = new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
+
+    function renderXrScene(gl, layer, pose) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(0.0, 0.0, 0.0, 0.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      if (camImg.complete && camImg.naturalWidth > 0 && camTex) {
+        try {
+          gl.bindTexture(gl.TEXTURE_2D, camTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, camImg);
+        } catch (_) { }
+      }
+
+      if (panelDirty && panelTex && panelCanvas) {
+        drawXrPanelCanvas();
+        gl.bindTexture(gl.TEXTURE_2D, panelTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, panelCanvas);
+      }
+
+      for (const view of pose.views) {
+        const vp = layer.getViewport(view);
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
+
+        gl.useProgram(gridProg);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+        const stride = 24;
+        const aPos = gl.getAttribLocation(gridProg, "aPos");
+        const aCol = gl.getAttribLocation(gridProg, "aCol");
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(aCol);
+        gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 12);
+        gl.uniformMatrix4fv(gl.getUniformLocation(gridProg, "uProj"), false, view.projectionMatrix);
+        gl.uniformMatrix4fv(gl.getUniformLocation(gridProg, "uView"), false, view.transform.inverse.matrix);
+        gl.drawArrays(gl.LINES, 0, gridVertCount);
+
+        const drawHeadLockedQuad = (buf, tex) => {
+          gl.useProgram(camProg);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          const qStride = 20;
+          const qPos = gl.getAttribLocation(camProg, "aPos");
+          const qUv = gl.getAttribLocation(camProg, "aUv");
+          gl.enableVertexAttribArray(qPos);
+          gl.vertexAttribPointer(qPos, 3, gl.FLOAT, false, qStride, 0);
+          gl.enableVertexAttribArray(qUv);
+          gl.vertexAttribPointer(qUv, 2, gl.FLOAT, false, qStride, 12);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.uniform1i(gl.getUniformLocation(camProg, "uTex"), 0);
+          gl.uniformMatrix4fv(gl.getUniformLocation(camProg, "uProj"), false, view.projectionMatrix);
+          gl.uniformMatrix4fv(gl.getUniformLocation(camProg, "uView"), false, HEAD_LOCKED_VIEW);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        };
+
+        if (camImg.complete && camImg.naturalWidth > 0) {
+          drawHeadLockedQuad(camQuadBuf, camTex);
+        }
+        if (debugQuadBuf && debugTex) {
+          drawHeadLockedQuad(debugQuadBuf, debugTex);
+        }
+        if (panelQuadBuf && panelTex) {
+          drawHeadLockedQuad(panelQuadBuf, panelTex);
+        }
+      }
+    }
+
+    function onXrFrame(t, frame) {
+      if (!xrSession || !questOn) return;
+      xrSession.requestAnimationFrame(onXrFrame);
+
+      try {
+        const pose = frame.getViewerPose(xrSpace);
+        const layer = xrSession.renderState.baseLayer;
+        if (pose && layer && xrGl) {
+          renderXrScene(xrGl, layer, pose);
+        }
+
+        if (!pose) {
+          statusText.textContent = "Quest ON: waiting for pose...";
+          return;
+        }
+
+        const { yaw, pitch } = yawPitchFromQuat(pose.transform.orientation);
+        if (refYaw === null) refYaw = yaw;
+        if (refPitch === null) refPitch = pitch;
+
+        const dYawDeg = ((yaw - refYaw) * 180) / Math.PI;
+        const dPitchDeg = ((pitch - refPitch) * 180) / Math.PI;
+
+        const pan = Math.max(800, Math.min(2200, Math.round(1500 + dYawDeg * 7.5)));
+        const tilt = Math.max(1000, Math.min(2000, Math.round(1500 + dPitchDeg * 7.5)));
+        xrDebug.pan = pan;
+        xrDebug.tilt = tilt;
+        xrDebug.dYaw = dYawDeg;
+        xrDebug.dPitch = dPitchDeg;
+
+        panSlider.value = pan;
+        tiltSlider.value = tilt;
+        updateLabels();
+
+        if (t - lastXrSend >= 50) {
+          lastXrSend = t;
+          postHead({ pan, tilt });
+        }
+
+        // Process Quest controller input for arm/hand control
+        processControllers(t, frame);
+
+        if (t - lastDebugDraw >= 80 && xrGl && debugTex && debugCanvas) {
+          lastDebugDraw = t;
+          drawXrDebugCanvas();
+          xrGl.bindTexture(xrGl.TEXTURE_2D, debugTex);
+          xrGl.texImage2D(xrGl.TEXTURE_2D, 0, xrGl.RGBA, xrGl.RGBA, xrGl.UNSIGNED_BYTE, debugCanvas);
+        }
+      } catch (err) {
+        statusText.textContent = `XR frame error: ${err.message}`;
+      }
+    }
+
+    async function toggleQuest() {
+      if (questOn) {
+        questOn = false;
+        questArmsOn = false;
+        xrBtn.textContent = "Quest Head: OFF";
+        xrBtn.classList.remove("quest-on");
+        const armsBtn = document.getElementById("xrArmsBtn");
+        armsBtn.textContent = "Quest Arms: OFF";
+        armsBtn.classList.remove("quest-on");
+        document.getElementById("questArmsStatus").textContent = "Arms tracking OFF";
+        ctrlRef.left = null; ctrlRef.right = null;
+        if (xrSession) {
+          await xrSession.end().catch(() => { });
+          xrSession = null;
+        }
+        statusText.textContent = "Quest tracking OFF";
+        return;
+      }
+
+      if (!navigator.xr) {
+        statusText.textContent = "WebXR unavailable on this browser/origin";
+        return;
+      }
+
+      try {
+        // Prefer immersive-ar (transparent passthrough on Quest), fall back to immersive-vr
+        const arSupported = navigator.xr.isSessionSupported
+          ? await navigator.xr.isSessionSupported("immersive-ar").catch(() => false)
+          : false;
+        const sessionMode = arSupported ? "immersive-ar" : "immersive-vr";
+        xrSession = await navigator.xr.requestSession(sessionMode, {
+          optionalFeatures: ["local-floor", "bounded-floor"]
+        });
+        xrGl = xrCanvas.getContext("webgl", { xrCompatible: true, alpha: true });
+        if (xrGl) {
+          initXrScene(xrGl);
+          await xrSession.updateRenderState({
+            baseLayer: new XRWebGLLayer(xrSession, xrGl)
+          });
+        }
+        xrSpace = await xrSession.requestReferenceSpace("local");
+        xrViewerSpace = await xrSession.requestReferenceSpace("viewer");
+        refYaw = null;
+        refPitch = null;
+        leftStickAction = "stand";
+        prevTrigDown.left = false;
+        prevTrigDown.right = false;
+        hoveredPanelIdx = -1;
+        panelCursor = null;
+        panelDirty = true;
+        questOn = true;
+        xrBtn.textContent = "Quest Head: ON";
+        xrBtn.classList.add("quest-on");
+        statusText.textContent = "Quest tracking ON";
+        setQuestArms(true);
+
+        xrSession.addEventListener("end", () => {
+          questOn = false;
+          xrSession = null;
+          xrViewerSpace = null;
+          if (leftStickAction !== "stand") {
+            leftStickAction = "stand";
+            sendBodyAction("stand");
+          }
+          xrBtn.textContent = "Quest Head: OFF";
+          xrBtn.classList.remove("quest-on");
+          setQuestArms(false);
+          statusText.textContent = "Quest session ended";
+        });
+
+        xrSession.requestAnimationFrame(onXrFrame);
+      } catch (err) {
+        statusText.textContent = `WebXR error: ${err.message}`;
+      }
+    }
+
+    panSlider.addEventListener("input", scheduleSend);
+    tiltSlider.addEventListener("input", scheduleSend);
+
+    window.addEventListener("keydown", (e) => {
+      if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName) && document.activeElement.type !== "range") {
+        return;
+      }
+      const step = Math.max(1, Number(stepEl.value) || 15);
+      if (e.key === "ArrowLeft") { e.preventDefault(); nudge(step, 0); }
+      if (e.key === "ArrowRight") { e.preventDefault(); nudge(-step, 0); }
+      if (e.key === "ArrowUp") { e.preventDefault(); nudge(0, -step); }
+      if (e.key === "ArrowDown") { e.preventDefault(); nudge(0, step); }
+      if (e.key.toLowerCase() === "c") { e.preventDefault(); centerHead(); }
+    });
+
+    loadArmConfig();
+    buildBodyActionUI();
+    updateLabels();
+  </script>
+
+
+</body><grammarly-desktop-integration data-grammarly-shadow-root="true" style="visibility: visible !important;"><template shadowrootmode="open"><style>
+      div.grammarly-desktop-integration {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+        -moz-user-select: none;
+        -webkit-user-select: none;
+        -ms-user-select:none;
+        user-select:none;
+      }
+
+      div.grammarly-desktop-integration:before {
+        content: attr(data-content);
+      }
+    </style><div aria-label="grammarly-integration" role="group" tabindex="-1" class="grammarly-desktop-integration" data-content="{&quot;mode&quot;:&quot;full&quot;,&quot;isActive&quot;:true,&quot;isUserDisabled&quot;:false}"></div></template></grammarly-desktop-integration></html>

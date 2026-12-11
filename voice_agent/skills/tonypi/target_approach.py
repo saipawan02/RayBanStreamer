@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import subprocess
 import time
 from dataclasses import dataclass
 from threading import Event
 from typing import TYPE_CHECKING, Callable
+from urllib.error import URLError
+from urllib.request import urlopen
 
 if TYPE_CHECKING:
     import numpy as np
@@ -31,7 +31,7 @@ HUES = {
     "blue": ((95, 130),),
 }
 SHAPES = ("round", "rectangular")
-TOOL_NAMES = {"tonypi_find_target", "tonypi_approach_target"}
+TOOL_NAMES = {"tonypi_find_target", "tonypi_calibrate_target", "tonypi_approach_target"}
 TOOL_SCHEMAS = [
     {
         "type": "function", "name": name, "description": description,
@@ -45,14 +45,31 @@ TOOL_SCHEMAS = [
         },
     }
     for name, description in (
-        ("tonypi_find_target", "Locate a target in TonyPi's camera without moving. "
-         "Use a configured target name or describe its color and shape."),
-        ("tonypi_approach_target", "Approach a visible target at a calibrated gap. "
-         "Use a configured target name or describe its color and shape."),
+        ("tonypi_find_target", "Locate one explicitly named target in TonyPi's "
+         "own camera to measure its color-and-shape contour without moving. "
+         "Requires a configured name or color and shape; this does not guide movement. "
+         "Never use for a general 'what's in front of you?' question with no target; "
+         "use capture_tonipy_stream for that."),
     )
 ]
+TOOL_SCHEMAS.append({
+    "type": "function", "name": "tonypi_calibrate_target",
+    "description": "Measure and remember a target's stopping width without moving TonyPi. "
+                   "Call only when the user says TonyPi is already at the desired stopping distance.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "Exact configured target name."},
+            "color": {"type": "string", "enum": sorted(HUES)},
+            "shape": {"type": "string", "enum": list(SHAPES)},
+            "at_stop_distance": {"type": "boolean", "enum": [True]},
+        },
+        "required": ["at_stop_distance"],
+    },
+})
 PHRASES = ("find the red ball", "go to the red ball", "stand next to the red ball",
-           "find the blue box", "go to the blue box", "approach the target")
+           "find the blue box", "go to the blue box", "approach the target",
+           "calibrate the red ball stop distance")
 
 
 @dataclass(frozen=True)
@@ -174,23 +191,34 @@ def detect_target(image: np.ndarray, target: Target) -> Observation:
     return matches[0]
 
 
+def snapshot_jpeg(url: str) -> bytes:
+    """Read one fresh JPEG from a short-lived TonyPi stream connection."""
+    for _ in range(3):
+        try:
+            with urlopen(url, timeout=4) as response:
+                data = bytearray()
+                while len(data) < 2_000_000:
+                    chunk = response.read1(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    start = data.find(b"\xff\xd8")
+                    if start >= 0:
+                        end = data.find(b"\xff\xd9", start + 2)
+                        if end >= 0:
+                            return bytes(data[start:end + 2])
+        except (OSError, URLError):
+            continue
+    raise ObservationError("TonyPi's camera did not return a fresh complete frame.")
+
+
 def snapshot(url: str) -> np.ndarray:
-    """Open a short-lived reader to avoid acting on an old buffered frame."""
+    """Decode a fresh frame for TonyPi's visual navigation."""
     import cv2
     import numpy as np
 
-    try:
-        result = subprocess.run(
-            [os.environ.get("FFMPEG_PATH", "ffmpeg"), "-hide_banner", "-loglevel", "error",
-             "-nostdin", "-rw_timeout", "2000000", "-i", url, "-frames:v", "1",
-             "-vf", f"scale={FRAME_WIDTH}:-2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
-            capture_output=True, timeout=4, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ObservationError("TonyPi's camera did not return a fresh frame.") from error
-    if result.returncode or not result.stdout:
-        raise ObservationError("TonyPi's camera did not return a fresh frame.")
-    image = cv2.imdecode(np.frombuffer(result.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    jpeg = snapshot_jpeg(url)
+    image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ObservationError("I couldn't decode TonyPi's camera frame.")
     return image
@@ -207,11 +235,26 @@ class TargetNavigator:
         self.upper_body = upper_body
         self.capture = capture
         self.detect = detect
+        self.calibrated_widths: dict[str, int] = {}
 
     def execute(self, name: str, arguments: dict, cancel: Event) -> str:
         if cancel.is_set():
             return ToolFailure("Workflow stopped.")
         try:
+            if name == "tonypi_calibrate_target":
+                if arguments.get("at_stop_distance") is not True:
+                    return ToolFailure("Confirm TonyPi is at the desired stopping distance first.")
+                target = self.settings.resolve({
+                    key: value for key, value in arguments.items() if key != "at_stop_distance"
+                })
+                observed = self.detect(self.capture(), target)
+                if cancel.is_set():
+                    return ToolFailure("Workflow stopped.")
+                width = round(observed.width)
+                if abs(observed.offset) > CENTER_TOLERANCE or not 24 <= width <= 160:
+                    return ToolFailure("Center the target at the desired gap, then measure again.")
+                self.calibrated_widths[target.name.casefold()] = width
+                return f"Measured {target.name} at {width} pixels for this session. TonyPi did not move."
             target = self.settings.resolve(arguments)
             if name == "tonypi_find_target":
                 if self.robot.dry_run:
@@ -232,15 +275,20 @@ class TargetNavigator:
             return ToolFailure("Connect to TonyPi before asking it to approach a target.")
         if self.robot.dry_run:
             return f"Dry run: would use TonyPi's camera to approach {target.name} and stop."
-        stop_width = target.stop_width
+        stop_width = self.calibrated_widths.get(target.name.casefold(), target.stop_width)
         if stop_width is None:
-            return ToolFailure(f"Measure {target.name} at the desired gap and add its stop width to TONYPI_TARGETS.")
+            return ToolFailure(
+                f"TonyPi stayed still. Place it at the desired gap from {target.name}, "
+                "then use tonypi_calibrate_target before approaching."
+            )
         if self.upper_body is None:
             return ToolFailure("I need TonyPi's head controls to align its camera before moving.")
         result = self.robot.robot_action("stand", cancel=cancel)
         if isinstance(result, ToolFailure):
             return result
-        result = self.upper_body.execute("tonypi_look", {"direction": "center"}, cancel)
+        result = self.upper_body.execute(
+            "tonypi_set_head", {"pan": 1500, "tilt": 1500}, cancel,
+        )
         if isinstance(result, ToolFailure):
             return result
         if cancel.wait(0.45):
