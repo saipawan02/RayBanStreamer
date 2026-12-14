@@ -1,0 +1,63 @@
+"""Phone speech must retain the voice wake gate and priority stop behavior."""
+import json
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.request import Request, urlopen
+
+from agent import VoiceAgent
+from text_input import serve_text_commands
+
+
+class PhoneTranscriptTests(unittest.TestCase):
+    def make_agent(self):
+        agent = SimpleNamespace(skills=[], speech_mode="agent", command_epoch=0,
+                                wake_until=0, wake_prefix_until=0,
+                                handle_command=Mock(), request_stop=Mock())
+        agent.command_from_transcript = lambda text: VoiceAgent.command_from_transcript(agent, text)
+        return agent
+
+    def post(self, port, text, identifier):
+        request = Request(f"http://127.0.0.1:{port}/transcript",
+                          data=json.dumps({"text": text, "id": identifier}).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request) as response:
+            return json.load(response)
+
+    @patch("text_input.record_event")
+    def test_background_speech_is_logged_but_not_executed(self, event):
+        agent = self.make_agent()
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "move forward", "one")["status"], "waiting_for_wake")
+        agent.handle_command.assert_not_called()
+        self.assertEqual(event.call_args.args[0], "transcript")
+
+    @patch("text_input.record_event")
+    def test_wake_command_runs_once_when_delivery_is_duplicated(self, event):
+        agent = self.make_agent()
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "Hey glasses, hi", "one")["status"], "accepted")
+            self.assertEqual(self.post(port, "Hey glasses, hi", "one")["status"], "duplicate")
+            deadline = time.monotonic() + 1
+            while not agent.handle_command.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        agent.handle_command.assert_called_once_with("hi", epoch=0)
+
+    @patch("text_input.record_event")
+    def test_stop_bypasses_command_worker(self, event):
+        agent = self.make_agent()
+        with serve_text_commands(agent, port=0) as port:
+            self.post(port, "Stop robot", "stop")
+        agent.request_stop.assert_called_once_with(background=True)
+        agent.handle_command.assert_not_called()
+
+    @patch("text_input.record_event")
+    def test_wake_after_background_speech_discards_the_prefix(self, event):
+        agent = self.make_agent()
+        with serve_text_commands(agent, port=0) as port:
+            self.post(port, "Cricket commentary. Hey glasses, hi.", "combined")
+            deadline = time.monotonic() + 1
+            while not agent.handle_command.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        agent.handle_command.assert_called_once_with("hi.", epoch=0)

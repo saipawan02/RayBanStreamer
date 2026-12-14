@@ -7,9 +7,9 @@
 
 set -e
 
-PROJECT_ROOT="/home/sai-pawan/Documents/RayBanStreamer"
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RELAY_DIR="$PROJECT_ROOT/server/relay"
-RESULTS_DIR="/tmp/task6_results"
+RESULTS_DIR="$PROJECT_ROOT/logs/task6_results"
 
 # Create results directory
 mkdir -p "$RESULTS_DIR"
@@ -88,7 +88,7 @@ run_test() {
     sleep 2
 
     # Find the FFmpeg log
-    FFMPEG_LOG=$(ls -t /tmp/ffmpeg_*_${test_mode}.log 2>/dev/null | head -1)
+    FFMPEG_LOG=$(ls -t "$PROJECT_ROOT/logs"/ffmpeg_*_${test_mode}.log 2>/dev/null | head -1)
 
     if [ -n "$FFMPEG_LOG" ]; then
         echo "Analyzing FFmpeg output: $FFMPEG_LOG"

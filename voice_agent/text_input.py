@@ -3,18 +3,86 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import socket
+import queue
+import time
+import re
+from collections import deque
+from pathlib import Path
 from threading import Thread
 
-from agent import VoiceAgent
+from agent import VoiceAgent, WAKE, STOP_COMMANDS, normalize, record_event
+
+
+EVENT_LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "voice-agent-events.jsonl"
+# DAT may combine background speech and the wake phrase into one final segment.
+PHONE_WAKE = re.compile(r"\b" + WAKE.pattern.removeprefix("^"), WAKE.flags)
+
+
+def read_events(limit: int = 1000) -> list[dict]:
+    if not EVENT_LOG_PATH.is_file():
+        return []
+    try:
+        lines = EVENT_LOG_PATH.read_text(encoding="utf-8").splitlines()[-limit:]
+        return [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError):
+        return []
 
 
 @contextmanager
 def serve_text_commands(agent: VoiceAgent, port: int = 8093):
+    transcripts = queue.Queue(maxsize=8)
+    seen = deque(maxlen=256)
+    from threading import Lock
+    ingress_lock = Lock()
+
+    def dispatch_transcripts():
+        while True:
+            item = transcripts.get()
+            if item is None:
+                return
+            command, epoch, received_at = item
+            try:
+                if time.monotonic() - received_at > 8:
+                    record_event("agent_error", {"stage": "phone_transcript", "message": "Expired queued utterance."})
+                    continue
+                agent.handle_command(command, epoch=epoch)
+            except Exception as error:
+                record_event("agent_error", {"stage": "phone_transcript", "error": type(error).__name__})
+            finally:
+                transcripts.task_done()
+
+    Thread(target=dispatch_transcripts, name="phone-transcripts", daemon=True).start()
+    class CommandServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+        def server_bind(self):
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
 
+        def do_GET(self) -> None:
+            if self.path == "/events":
+                self.send_json({"events": read_events()})
+                return
+            if self.path != "/health":
+                self.send_error(404)
+                return
+            self.send_json({"pid": os.getpid(),
+                           "speech_mode": getattr(agent, "speech_mode", "agent"),
+                           "speech_backend": getattr(agent, "speech_backend", "unknown"),
+                           "speech_model": getattr(agent, "speech_model", "unknown"),
+                           "skills": [
+                {"name": skill.identifier, "tools": [tool["name"] for tool in skill.tool_schemas]}
+                for skill in agent.skills
+            ]})
+
         def do_POST(self) -> None:
-            if self.path != "/command":
+            if self.path not in ("/command", "/transcript"):
                 self.send_error(404)
                 return
             if self.headers.get_content_type() != "application/json":
@@ -31,6 +99,41 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
             text = body.get("text") if isinstance(body, dict) else None
             if not isinstance(text, str) or not 0 < len(text.strip()) <= 1500:
                 self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
+                return
+            if self.path == "/transcript":
+                identifier = body.get("id")
+                if not isinstance(identifier, str) or not 1 <= len(identifier) <= 100:
+                    self.send_json({"error": "A transcript ID is required."}, 400)
+                    return
+                if getattr(agent, "speech_mode", "agent") != "agent":
+                    self.send_json({"error": "Full agent mode is required."}, 409)
+                    return
+                with ingress_lock:
+                    if identifier in seen:
+                        self.send_json({"status": "duplicate"}, 200)
+                        return
+                    seen.append(identifier)
+                    record_event("transcript", {"text": text, "final": True, "source": "meta_dat"})
+                    wake = PHONE_WAKE.search(text)
+                    if wake:
+                        record_event("wake_detected", {"phrase": "hey glasses", "source": "meta_dat"})
+                    activated_text = text[wake.start():] if wake else text
+                    # Match the acoustic path's explicit emergency phrases without a wake.
+                    emergency = normalize(text) in {"stop robot", "cancel workflow"}
+                    command = normalize(text) if emergency else agent.command_from_transcript(activated_text)
+                    if command is None:
+                        self.send_json({"status": "waiting_for_wake"}, 202)
+                        return
+                    if normalize(command) in STOP_COMMANDS:
+                        agent.request_stop(background=True)
+                    else:
+                        try:
+                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic()))
+                        except queue.Full:
+                            record_event("agent_error", {"stage": "phone_transcript", "message": "Command queue full."})
+                            self.send_json({"error": "Command queue full."}, 429)
+                            return
+                self.send_json({"status": "accepted"}, 202)
                 return
             try:
                 reply = agent.handle_text(text)
@@ -54,11 +157,9 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                 pass
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server = CommandServer(("127.0.0.1", port), Handler)
     except OSError as error:
-        print(f"Control Room text input unavailable on port {port}: {error}", flush=True)
-        yield None
-        return
+        raise RuntimeError(f"Control Room port {port} is already occupied or unavailable") from error
 
     with server:
         thread = Thread(target=server.serve_forever, name="control-room-input", daemon=True)
@@ -69,3 +170,8 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
         finally:
             server.shutdown()
             thread.join()
+            # Never block server shutdown behind an active device command.
+            try:
+                transcripts.put_nowait(None)
+            except queue.Full:
+                pass

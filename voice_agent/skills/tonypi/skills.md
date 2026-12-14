@@ -137,7 +137,7 @@ Report the number of acknowledged step commands. The robot does not measure step
 
 If the user refers to an unidentified robot in view, use a recent camera frame
 to identify it. Named TonyPi commands can connect directly. Later actions reuse
-the connection. Use `robot_status` for connection questions and `disconnect_tonypi`
+the connection. Use `tonypi_status` for TonyPi connection questions and `disconnect_tonypi`
 to stop and forget TonyPi. Map “stop” to `stand`. Never invent an action.
 
 The connect tool opens SSH as `pi` to the selected TonyPi host. If its control service is down, it runs `cd ~/wtlite && ./strt.sh` through that SSH session and waits for port 8082. The disconnect tool sends `stand` and closes the SSH connection. A new glasses session clears the selected robot and closes its connection.

@@ -10,8 +10,8 @@ enum class VoiceCommand {
 class VoiceCommandClassifier {
     private val punctuation = Regex("""[.!?,]+""")
     private val whitespace = Regex("""\s+""")
-    private val wakeWord = Regex("^hey glasses +")
-    private val start = "(?:start|begin|enable|turn on|stream|start streaming)"
+    private val wakeWord = Regex("^hey (?:glasses|glasess) +")
+    private val start = "(?:start|begin|enable|connect|turn on|stream|start streaming)"
     private val stop = "(?:stop|end|disable|turn off|stop streaming)"
     private val video = "(?:video|the video|camera|the camera)"
     private val audio = "(?:audio|the audio|microphone|the microphone|mic|the mic)"

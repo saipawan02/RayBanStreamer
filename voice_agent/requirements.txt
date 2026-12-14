@@ -1,4 +1,6 @@
-vosk>=0.3.45,<0.4
+sherpa-onnx>=2,<3
+sentencepiece>=0.2,<1
+faster-whisper>=1.2,<2
 paramiko>=3.5,<5
 langgraph>=1.2,<2
 jsonschema>=4,<5

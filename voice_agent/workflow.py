@@ -110,6 +110,7 @@ class ExecutionFlow:
                 state["frame"], state["history"], ctx["deadline"] - time.monotonic()
             ) or {}
 
+        model_started = time.monotonic()
         try:
             try:
                 decision = decide()
@@ -129,6 +130,13 @@ class ExecutionFlow:
         if interrupted := self._interrupted(state, ctx):
             return interrupted
         calls = decision.get("calls") or ([decision] if decision.get("name") else [])
+        ctx["emit"]("model_decision", {
+            "run_id": ctx["run_id"],
+            "duration_ms": round((time.monotonic() - model_started) * 1000),
+            "calls": [{"id": call.get("id"), "tool": call.get("name"),
+                       "arguments": call.get("arguments")} for call in calls],
+            "answer": decision.get("answer", "") if not calls else "",
+        })
         if not calls:
             if ctx["completion_required"]():
                 if state["completion_retries"] >= 2:
@@ -173,8 +181,18 @@ class ExecutionFlow:
         step = state["steps"] + 1
         ctx["emit"]("workflow_step", {
             "run_id": ctx["run_id"], "step": step, "tool": decision["name"],
+            "call_id": decision["id"],
         })
+        tool_started = time.monotonic()
         result, new_frame = ctx["execute"](decision, state["frame"])
+        ctx["emit"]("tool_result", {
+            "run_id": ctx["run_id"], "step": step, "tool": decision["name"],
+            "call_id": decision["id"], "result": str(result),
+            "status": "failed" if isinstance(result, ToolFailure) else "ok",
+            "duration_ms": round((time.monotonic() - tool_started) * 1000),
+            "image_bytes": len(new_frame) if isinstance(new_frame, bytes) else None,
+            "frame_count": len(new_frame) if isinstance(new_frame, tuple) else None,
+        })
         updates: dict[str, Any] = {
             "steps": step, "last_result": str(result), "completion_retries": 0,
         }

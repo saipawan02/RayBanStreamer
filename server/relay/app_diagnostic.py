@@ -111,7 +111,9 @@ async def media_websocket(
         manifest_file = None
 
     # Task 5.2: Open FIFO write log
-    fifo_log_path = f'/tmp/fifo_write_log_{session_id[:8]}.jsonl'
+    log_dir = Path(__file__).resolve().parents[2] / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    fifo_log_path = str(log_dir / f'fifo_write_log_{session_id[:8]}.jsonl')
     try:
         fifo_write_log = open(fifo_log_path, 'w')
         fifo_write_logs[session_id] = fifo_write_log
@@ -424,7 +426,9 @@ async def start_ffmpeg(session_id: str) -> Optional[subprocess.Popen]:
 
     try:
         # Start FFmpeg with detailed logging
-        stderr_log = f'/tmp/ffmpeg_{session_id[:8]}_debug.log'
+        log_dir = Path(__file__).resolve().parents[2] / 'logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stderr_log = str(log_dir / f'ffmpeg_{session_id[:8]}_debug.log')
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,

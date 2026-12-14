@@ -18,6 +18,7 @@ venv/
 android/.gradle/
 android/build/
 android/app/build/
+android/app/src/main/assets/model-en-us/
 android/local.properties
 *.keystore
 *-backup/
@@ -30,11 +31,16 @@ build/
 # data
 /srv/
 /data/
+/voice_agent/models/
 *.parquet
 !tests/**/*.parquet
 /tmp/
 
 # logs and runtime
+/logs/
+/.runtime/
+/TESTLOG.md
+/qwen connection.txt
 *.log
 *.pid
 nohup.out

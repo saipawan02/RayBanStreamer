@@ -1,0 +1,83 @@
+package com.glassesstream.uplink
+
+import com.glassesstream.util.SystemClocks
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+/** Ordered, bounded delivery of final DAT transcripts. Never retry device commands. */
+class TranscriptUplink(
+    scope: CoroutineScope,
+    private val onStatus: (String) -> Unit,
+    private val onDelivered: () -> Unit = {},
+) {
+    private data class Pending(val host: String, val text: String, val id: String,
+                               val generation: Int, val capturedAt: Long)
+    private val clocks = SystemClocks()
+    private var generation = 0
+    private val pending = Channel<Pending>(8)
+    private val client = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
+    @Volatile var enabled = false
+        set(value) {
+            if (field != value) generation++
+            field = value
+        }
+
+    init {
+        scope.launch {
+            for (item in pending) {
+                if (!enabled || item.generation != generation) continue
+                if (clocks.elapsedRealtimeNanos() - item.capturedAt > 3_000_000_000L) {
+                    onStatus("Old transcript discarded: laptop connection too slow")
+                    continue
+                }
+                val delivered = withContext(Dispatchers.IO) {
+                    try {
+                        val scheme = if (item.host.contains(".trycloudflare.com")) "https" else "http"
+                        val body = JSONObject().put("text", item.text).put("id", item.id).toString()
+                        val request = Request.Builder()
+                            .url("$scheme://${item.host}:8090/api/agent/transcript")
+                            .post(body.toRequestBody("application/json".toMediaType())).build()
+                        client.newCall(request).execute().use { response ->
+                            response.isSuccessful to (if (response.isSuccessful) {
+                                "Transcript delivered to laptop"
+                            } else {
+                                "Transcript upload failed (HTTP ${response.code})"
+                            })
+                        }
+                    } catch (_: Exception) {
+                        false to "Transcript upload failed: laptop unavailable"
+                    }
+                }
+                onStatus(delivered.second)
+                if (delivered.first && enabled && item.generation == generation) {
+                    onDelivered()
+                }
+            }
+        }
+    }
+
+    fun send(host: String, text: String) {
+        if (!enabled || text.isBlank()) return
+        val activated = TranscriptGate.activatedText(text)
+        if (activated == null) {
+            onStatus("Waiting for Hey Glasses; transcript stays on phone")
+            return
+        }
+        if (host.isBlank()) {
+            onStatus("Configure the server host before uploading transcripts")
+        } else if (pending.trySend(Pending(host, activated, UUID.randomUUID().toString(),
+                       generation, clocks.elapsedRealtimeNanos())).isFailure) {
+            onStatus("Transcript upload queue full")
+        }
+    }
+}

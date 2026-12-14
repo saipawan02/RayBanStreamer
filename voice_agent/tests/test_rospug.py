@@ -1,0 +1,123 @@
+"""RoSPug skill contract and safe MCP dispatch."""
+
+import io
+import json
+import unittest
+from threading import Event
+from unittest.mock import patch
+
+from agent import VoiceAgent, visual_skill
+from skills.registry import load_skills
+from skills.rospug.skill import RoSPugSkill
+from skills.tonypi.skill import TonyPiSkill
+from workflow import ToolFailure
+
+
+class RoSPugSkillTest(unittest.TestCase):
+    def setUp(self):
+        self.skill = RoSPugSkill("http://192.0.2.5:8765", dry_run=True)
+
+    def test_loads_from_registry(self):
+        [skill] = load_skills({
+            "VOICE_AGENT_SKILLS": "rospug", "ROSPUG_URL": "http://192.0.2.5:8765",
+        }, dry_run=True)
+        self.assertEqual(skill.identifier, "rospug")
+        self.assertEqual(skill.tools.base_url, "http://192.0.2.5:8765")
+
+    def test_visual_identification_checks_rospug_and_retains_target(self):
+        tonypi = TonyPiSkill("192.0.2.9", dry_run=True)
+        agent = VoiceAgent(object(), [tonypi, self.skill], feedback=False)
+        with patch.object(self.skill.tools, "status", return_value="RoSPug is online") as status:
+            answer, frame = agent._apply_decision(
+                {"name": "identify_device", "arguments": {
+                    "target": "rospug", "answer": "That is RoSPug."
+                }}, b"jpeg frame", "what robot is this", Event(), from_glasses=False,
+            )
+        self.assertEqual((answer, frame), ("That is RoSPug. RoSPug is reachable.", None))
+        self.assertTrue(self.skill.connected)
+        self.assertEqual(agent._connected_device(), "rospug")
+        self.assertEqual(agent.active_visual_device, "rospug")
+        status.assert_called_once()
+        self.assertTrue(visual_skill(self.skill))
+
+    def test_health_and_remote_instructions_use_documented_paths(self):
+        with patch("skills.rospug.tools.urlopen") as request:
+            request.return_value.__enter__.side_effect = [
+                io.BytesIO(b'{"ok":true}'), io.BytesIO(b"# RoSPug\nUse tools"),
+                io.BytesIO(b"# RoSPug\nUse tools"),
+                io.BytesIO(b"# RoSPug\nUse tools"),
+            ]
+            self.assertIn('"ok":true', self.skill.execute("rospug_health", {}))
+            self.assertIn("Use tools", self.skill.execute("rospug_read_skill", {}))
+            self.assertIn("Use tools", self.skill.execute("rospug_capabilities", {}))
+            self.assertIn("Use tools", self.skill.execute("rospug_help", {"question": "what can it do?"}))
+        self.assertEqual(request.call_args_list[0].args[0], "http://192.0.2.5:8765/health")
+        self.assertEqual(request.call_args_list[1].args[0], "http://192.0.2.5:8765/skill.md")
+
+    def test_prompt_uses_remote_instructions(self):
+        with patch.object(self.skill.tools, "read_skill", return_value="Live RoSPug instructions") as read:
+            self.assertIn("Live RoSPug instructions", self.skill.instructions)
+            self.assertIn("Live RoSPug instructions", self.skill.instructions)
+        read.assert_called_once()
+
+    def test_discovers_schema_and_rejects_invalid_action_before_dispatch(self):
+        discovered = [{"name": "move", "description": "Move one step", "input_schema": {
+            "type": "object", "properties": {"direction": {
+                "type": "string", "enum": ["forward", "backward"],
+            }}, "required": ["direction"], "additionalProperties": False,
+        }}]
+        with patch.object(self.skill.tools, "_list_tools", return_value=discovered):
+            names = json.loads(self.skill.execute("rospug_list_tools", {}))
+        self.assertEqual(names[0]["name"], "move")
+        invalid = self.skill.execute("rospug_call_tool", {
+            "tool_name": "move", "arguments": {"direction": "sideways"},
+        })
+        self.assertIsInstance(invalid, ToolFailure)
+        with patch.object(self.skill.tools, "_call") as call:
+            valid = self.skill.execute_step("rospug_call_tool", {
+                "tool_name": "move", "arguments": {"direction": "forward"},
+            }, Event())
+            self.assertIn("Dry run", valid)
+            call.assert_not_called()
+
+    def test_requires_discovery_and_honours_cancellation(self):
+        command = {"tool_name": "move", "arguments": {}}
+        self.assertIsInstance(self.skill.execute("rospug_call_tool", command), ToolFailure)
+        cancelled = Event()
+        cancelled.set()
+        self.assertEqual(self.skill.execute_step("rospug_call_tool", command, cancelled),
+                         "Workflow stopped.")
+
+    def test_live_mcp_response_must_confirm_success(self):
+        from types import SimpleNamespace
+
+        self.skill.tools.dry_run = False
+        self.skill.tools._schemas["move"] = {"type": "object", "properties": {}}
+        accepted = SimpleNamespace(isError=False, structuredContent={"ok": True}, content=[])
+        rejected = SimpleNamespace(isError=False, structuredContent={"ok": False}, content=[])
+        with patch.object(self.skill.tools, "status", return_value="RoSPug healthy") as status, \
+             patch.object(self.skill.tools, "_call", side_effect=[accepted, rejected]) as call:
+            self.assertIn('{"ok": true}', self.skill.tools.call_tool("move", {}, Event()))
+            self.assertIsInstance(self.skill.tools.call_tool("move", {}, Event()), ToolFailure)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(status.call_count, 3)
+
+    def test_rospug_status_dispatches_to_rospug_even_when_tonypi_is_present(self):
+        tonypi = TonyPiSkill("192.0.2.9", dry_run=True)
+        agent = VoiceAgent(object(), [tonypi, self.skill], feedback=False)
+        self.assertNotIn("robot_status", agent.tools)
+        self.assertIn("tonypi_status", agent.tools)
+        self.assertIn("rospug_status", agent.tools)
+        with patch.object(self.skill.tools, "status", return_value="RoSPug is docked") as status, \
+                patch.object(tonypi.tools, "robot_status") as wrong_robot:
+            result, frame = agent._apply_decision(
+                {"name": "rospug_status", "arguments": {}}, None,
+                "is rospug connected", Event(), from_glasses=False,
+            )
+        self.assertEqual((result, frame), ("RoSPug is docked", None))
+        status.assert_called_once()
+        wrong_robot.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

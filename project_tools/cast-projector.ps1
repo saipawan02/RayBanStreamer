@@ -2,6 +2,7 @@
 param(
     [string]$SinkName = 'DBOD02',
     [int]$DevToolsPort = 0,
+    [int]$DiscoverySeconds = 20,
     [switch]$Sample,
     [string]$HtmlPath,
     [string]$FilePath,
@@ -60,9 +61,9 @@ function Get-DevToolsJson([string]$Path) {
     return Invoke-RestMethod -Uri "http://127.0.0.1:$DevToolsPort$Path" -TimeoutSec 2
 }
 
-function Receive-CdpMessage($Socket) {
+function Receive-CdpMessage($Socket, [int]$TimeoutMs = 15000) {
     $timeout = New-Object Threading.CancellationTokenSource
-    $timeout.CancelAfter(15000)
+    $timeout.CancelAfter($TimeoutMs)
     $buffer = New-Object byte[] 65536
     $stream = New-Object System.IO.MemoryStream
     do {
@@ -81,6 +82,7 @@ function Send-CdpCommand($Socket, [int]$Id, [string]$Method, $Params = @{}) {
 }
 
 $sourceUrl = $null
+$navigationUrl = $null
 if (($Sample.IsPresent + [bool]$HtmlPath + [bool]$FilePath + [bool]$Url) -gt 1) {
     throw 'Choose exactly one source: -Sample, -HtmlPath, -FilePath, or -Url.'
 }
@@ -99,7 +101,8 @@ if ($HtmlPath) {
     if ($Url -notmatch '^https?://') {
         throw 'Chrome Cast URL sources must use http:// or https://. RTSP is not supported directly by Chrome tabs.'
     }
-    $sourceUrl = $Url
+    $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($sampleHtml)
+    $navigationUrl = $Url
 } else {
     throw 'Pass one source: -Sample, -HtmlPath <file.html>, -FilePath <file.pdf>, or -Url <http(s)-url>.'
 }
@@ -145,9 +148,10 @@ try {
     Send-CdpCommand $socket $nextId 'Cast.enable'
     $enableId = $nextId; $nextId++
     $sinks = @()
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $deadline = [DateTime]::UtcNow.AddSeconds($DiscoverySeconds)
     while ([DateTime]::UtcNow -lt $deadline) {
-        try { $message = Receive-CdpMessage $socket } catch { break }
+        $remainingMs = [int][Math]::Max(100, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        try { $message = Receive-CdpMessage $socket $remainingMs } catch { break }
         Write-Host ('CDP discovery: ' + ($message | ConvertTo-Json -Compress -Depth 6))
         if ($message.method -eq 'Cast.sinksUpdated') {
             $sinks = @($message.params.sinks)
@@ -159,18 +163,60 @@ try {
     if (-not $sink) { $sink = $sinks | Where-Object { $_.name -like "*$SinkName*" } | Select-Object -First 1 }
     if (-not $sink) {
         $available = ($sinks | ForEach-Object { $_.name }) -join ', '
+        if (-not $available) {
+            throw "No Google Cast receivers were discovered. Check that '$SinkName' is powered on, Cast is enabled, and the laptop and projector are on the same network without client isolation."
+        }
         throw "Cast receiver '$SinkName' was not found. Discovered: $available"
     }
     $castSinkName = $sink.name
 
+    if ($navigationUrl) {
+        Send-CdpCommand $socket $nextId 'Page.navigate' @{ url = $navigationUrl }
+        $navigateId = $nextId; $nextId++
+        while ($true) {
+            $message = Receive-CdpMessage $socket
+            if ($message.id -eq $navigateId) {
+                if ($message.error) { throw ($message.error.message) }
+                if ($message.result.errorText) { throw ($message.result.errorText) }
+                break
+            }
+        }
+        $navigated = $false
+        for ($i = 0; $i -lt 20 -and -not $navigated; $i++) {
+            $targets = Get-DevToolsJson '/json/list'
+            $navigated = [bool]($targets | Where-Object {
+                $_.id -eq $target.id -and $_.url.TrimEnd('/') -eq $navigationUrl.TrimEnd('/')
+            })
+            if (-not $navigated) { Start-Sleep -Milliseconds 250 }
+        }
+        if (-not $navigated) {
+            $seenUrls = ($targets | Where-Object { $_.type -eq 'page' } | ForEach-Object { $_.url }) -join ', '
+            throw "Chrome did not navigate the cast tab to $navigationUrl. Tabs: $seenUrls"
+        }
+    }
     Send-CdpCommand $socket $nextId 'Cast.startTabMirroring' @{ sinkName = $sink.name }
     $startId = $nextId; $nextId++
-    while ($true) {
-        $message = Receive-CdpMessage $socket
+    $startAccepted = $false
+    $sessionActive = $false
+    $sessionDeadline = [DateTime]::UtcNow.AddSeconds(20)
+    while ([DateTime]::UtcNow -lt $sessionDeadline -and -not ($startAccepted -and $sessionActive)) {
+        $remainingMs = [int][Math]::Max(100, ($sessionDeadline - [DateTime]::UtcNow).TotalMilliseconds)
+        try { $message = Receive-CdpMessage $socket $remainingMs } catch { break }
+        Write-Host ('CDP cast status: ' + ($message | ConvertTo-Json -Compress -Depth 6))
         if ($message.id -eq $startId) {
             if ($message.error) { throw ($message.error.message) }
-            break
+            $startAccepted = $true
         }
+        if ($message.method -eq 'Cast.issueUpdated' -and $message.params.issueMessage) {
+            throw "Chrome Cast reported: $($message.params.issueMessage)"
+        }
+        if ($message.method -eq 'Cast.sinksUpdated') {
+            $activeSink = $message.params.sinks | Where-Object { $_.name -eq $sink.name } | Select-Object -First 1
+            if ($activeSink -and $activeSink.session) { $sessionActive = $true }
+        }
+    }
+    if (-not $startAccepted -or -not $sessionActive) {
+        throw "Chrome did not establish a Cast session on '$($sink.name)'."
     }
     Write-Output "CAST_READY Casting '$($target.title)' to '$($sink.name)'. Press Enter to stop."
     [Console]::ReadLine() | Out-Null

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glasses transcription test</title>
+<style>
+body{margin:0;background:#091320;color:#e8f0fb;font:17px/1.6 system-ui,sans-serif}
+main{max-width:900px;margin:40px auto;padding:0 24px}a{color:#85caff}
+h1{font-size:32px;margin-bottom:8px}.muted{color:#a6b5c8}
+#status{padding:16px;border:1px solid #34455c;border-radius:12px;margin:24px 0}
+.row{padding:18px;margin:12px 0;background:#132237;border-radius:12px;overflow-wrap:anywhere}
+.wake{color:#7cf4aa;border:1px solid #398853;background:#102d23}
+time{display:block;font-size:13px;color:#a6b5c8}.error{color:#ffaca7}
+button{background:#243c59;color:white;border:1px solid #4d6685;padding:10px 18px;border-radius:8px;cursor:pointer}
+</style>
+<main>
+<a href="/">← Control Room</a>
+<h1>Glasses transcription test</h1>
+<p class="muted">Speak naturally. Final transcripts appear after a pause. Detected “Hey Glasses” wakes appear in green as soon as the detector fires.</p>
+<p>Run the voice listener with <code>--transcription-test</code> to transcribe all speech without executing commands.</p>
+<div id="status" role="status">Connecting to event feed…</div>
+<button id="clear">Clear this view</button>
+<div id="rows" role="log" aria-live="polite"></div>
+</main>
+<script>
+const rows=document.getElementById('rows'), status=document.getElementById('status');
+let since=Date.now(), seen=new Set();
+document.getElementById('clear').onclick=()=>{since=Date.now();seen.clear();rows.replaceChildren();};
+async function poll(){
+try{
+const response=await fetch('/api/events',{cache:'no-store'});
+if(!response.ok)throw new Error('Event feed returned '+response.status);
+const {events}=await response.json();
+if(status.textContent.startsWith('Connecting')||status.textContent.startsWith('Unable'))status.textContent='Event feed connected. Waiting for glasses speech / test listener.';
+for(const e of events){
+if(e.ts<since)continue;
+const key=JSON.stringify(e);if(seen.has(key))continue;seen.add(key);
+if(e.kind==='agent_status')status.textContent=e.data.audio==='receiving'?'Receiving glasses audio':'Glasses audio disconnected';
+if(e.kind==='transcription_test_status')status.textContent='Transcription test ready. Connect the glasses audio stream.';
+if(e.kind==='transcription_started')status.textContent=`${e.data.model || 'Whisper'}: transcribing ${(e.data.speech_ms/1000).toFixed(1)}s of speech; queue ${(e.data.queue_ms/1000).toFixed(1)}s`;
+if(e.kind==='transcription_timing')status.textContent=e.data.outcome==='no_speech'?'Filtered non-speech audio':`Last processing ${(e.data.processing_ms/1000).toFixed(1)}s; queue ${(e.data.queue_ms/1000).toFixed(1)}s; speed ${e.data.rtf}× real time`;
+if(!['transcription_test','wake_detected','agent_error'].includes(e.kind))continue;
+const row=document.createElement('div');row.className='row';
+const time=document.createElement('time');time.textContent=new Date(e.ts).toLocaleTimeString();row.append(time);
+const text=document.createElement('div');
+if(e.kind==='wake_detected'){row.classList.add('wake');text.textContent='✓ Wake detected: '+e.data.phrase;}
+else if(e.kind==='agent_error'){row.classList.add('error');text.textContent=e.data.message||JSON.stringify(e.data);}
+else{text.textContent=e.data.text;if(e.data.inference_ms!==undefined){const metrics=document.createElement('small');metrics.className='muted';metrics.textContent=`Queue ${(e.data.queue_ms/1000).toFixed(2)}s · Whisper ${(e.data.inference_ms/1000).toFixed(2)}s · after capture ${(e.data.after_capture_ms/1000).toFixed(2)}s`;row.append(metrics);}}
+row.append(text);rows.prepend(row);while(rows.children.length>150)rows.lastChild.remove();
+}
+if(seen.size>1000)seen=new Set(events.map(e=>JSON.stringify(e)));
+}catch(error){status.textContent='Unable to read events: '+error.message;}
+setTimeout(poll,400);
+}poll();
+</script>
+</html>

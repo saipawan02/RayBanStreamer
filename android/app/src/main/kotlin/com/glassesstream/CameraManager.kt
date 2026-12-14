@@ -120,6 +120,14 @@ class CameraManager(
     private var hfpConfigured = false
     private var voiceOnly = false
     private var voiceCamera = false
+    val isVoiceUploading: Boolean get() = voiceOnly || (voiceCamera && uploadAudio)
+    var transcriptMode = false
+        private set
+
+    fun setTranscriptMode(enabled: Boolean) {
+        transcriptMode = enabled
+        setAudioUploadEnabled(!enabled)
+    }
     var onVoiceCommand: ((VoiceCommand) -> Unit)? = null
     var onStreamingTranscription: ((String, Boolean) -> Unit)? = null
     var onSpeakRequest: ((String, String) -> Unit)? = null
@@ -191,7 +199,7 @@ class CameraManager(
             token = settings.wsToken,
             sessionId = sessionId,
             scope = coroutineScope,
-            mode = mode,
+            mode = if (mode == "camera" && !uploadAudio) "video" else mode,
             audioSampleRate = sampleRate,
         )
         mediaUplink = uplink
@@ -206,7 +214,16 @@ class CameraManager(
     }
 
     fun startVoiceStream() {
-        if (stream != null || voiceOnly || startStreamingJob?.isActive == true) return
+        if (stream != null) {
+            if (isVoiceUploading) return
+            stopStreaming()
+            voiceCamera = true
+            uploadVideo = true
+            uploadAudio = true
+            startStreaming()
+            return
+        }
+        if (voiceOnly || startStreamingJob?.isActive == true) return
         if (session?.state?.value != DeviceSessionState.STARTED) {
             _status.value = "Glasses session is not ready"
             return
@@ -225,20 +242,12 @@ class CameraManager(
             voiceOnly = true
             uploadVideo = false
             uploadAudio = true
-            val offlineRecognizer = try {
-                OfflineStopRecognizer.load(context)
-            } catch (error: Exception) {
-                voiceOnly = false
-                _status.value = "Voice stream failed: offline speech model unavailable"
-                return@launch
-            }
             initializeMediaUplink("audio", 16000)
             val uplink = mediaUplink
             val ready = uplink != null && withTimeoutOrNull(10_000) {
                 uplink.state.first { it == ConnectionState.Connected || it is ConnectionState.Error }
             } == ConnectionState.Connected
             if (!ready || !configureHfpAudio()) {
-                offlineRecognizer.close()
                 stopStreaming()
                 _status.value = if (ready) {
                     "Voice stream failed: glasses call audio route unavailable"
@@ -247,8 +256,7 @@ class CameraManager(
                 }
                 return@launch
             }
-            if (!startHfpAudioCapture(offlineRecognizer)) {
-                offlineRecognizer.close()
+            if (!startHfpAudioCapture()) {
                 stopStreaming()
                 _status.value = "Voice stream failed: glasses microphone capture unavailable"
                 return@launch
@@ -259,7 +267,9 @@ class CameraManager(
     }
 
     fun startCameraVoiceStream() {
-        if (stream != null || voiceOnly || startStreamingJob?.isActive == true) return
+        if (stream != null || startStreamingJob?.isActive == true) return
+        val keepVoice = voiceOnly
+        if (keepVoice) stopStreaming()
         if (session?.state?.value != DeviceSessionState.STARTED) {
             _status.value = "Glasses session is not ready"
             return
@@ -270,12 +280,20 @@ class CameraManager(
         }
         voiceCamera = true
         uploadVideo = true
-        uploadAudio = true
+        uploadAudio = keepVoice
         uploadImu = false
         startStreaming()
     }
 
     fun stopVoiceStream(): Boolean {
+        if (voiceCamera && uploadAudio) {
+            stopStreaming()
+            voiceCamera = true
+            uploadVideo = true
+            uploadAudio = false
+            startStreaming()
+            return true
+        }
         if (!voiceOnly) return false
         stopStreaming()
         return true
@@ -283,7 +301,9 @@ class CameraManager(
 
     fun stopCameraStream(): Boolean {
         if (stream == null && !voiceCamera) return false
+        val keepVoice = voiceCamera && uploadAudio
         stopStreaming()
+        if (keepVoice) startVoiceStream()
         return true
     }
 
@@ -531,7 +551,7 @@ class CameraManager(
     /**
      * Start capturing audio via HFP using AudioRecord
      */
-    private fun startHfpAudioCapture(offlineRecognizer: OfflineStopRecognizer? = null): Boolean {
+    private fun startHfpAudioCapture(): Boolean {
         if ((!settings.audioEnabled && !voiceOnly) || !hfpConfigured) return false
 
         try {
@@ -573,21 +593,10 @@ class CameraManager(
                                 val presentationTimeUs = System.nanoTime() / 1000
                                 mediaUplink?.sendAudioFrame(buffer.copyOf(bytesRead), presentationTimeUs)
                             }
-                            val command = offlineRecognizer?.accept(buffer, bytesRead) { text, isFinal ->
-                                coroutineScope.launch(Dispatchers.Main) {
-                                    onStreamingTranscription?.invoke(text, isFinal)
-                                }
-                            }
-                            if (command != null && command != VoiceCommand.UNKNOWN && voiceOnly) {
-                                coroutineScope.launch(Dispatchers.Main) { onVoiceCommand?.invoke(command) }
-                                break
-                            }
                         }
                     }
                 } catch (error: Exception) {
                     Log.e(TAG, "HFP audio capture interrupted", error)
-                } finally {
-                    offlineRecognizer?.close()
                 }
                 Log.i(TAG, "HFP audio capture stopped after $frameCount frames")
             }
@@ -712,7 +721,7 @@ class CameraManager(
                 frameRate = settings.frameRate,
                 compressVideo = true,  // HEVC compressed
                 // Try in-stream audio with SDK 1.1.0
-                audioCodec = if (settings.audioEnabled || voiceCamera) {
+                audioCodec = if (uploadAudio && settings.audioEnabled) {
                     AudioCodec.PCM(
                         sampleRate = when (settings.audioSampleRate) {
                             16000 -> AudioSampleRate.RATE_16000

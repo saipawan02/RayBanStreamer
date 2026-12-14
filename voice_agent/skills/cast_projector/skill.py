@@ -67,7 +67,7 @@ TOOLS = [
 
 class CastProjectorSkill:
     identifier = "cast_projector"
-    visual_description = "A Dangbei DBOX02 projector or a projected Makers Lab welcome slide."
+    visual_description = "A Dangbei DBOD02 projector or a projected Makers Lab welcome slide."
 
     def __init__(self, *, sink_name: str = "DBOD02", dry_run: bool = False):
         self.tools = CastProjectorTools(sink_name=sink_name, dry_run=dry_run)
@@ -125,7 +125,8 @@ class CastProjectorSkill:
         source = arguments.get("source")
         if not isinstance(source, str):
             return "Tell me which source to cast."
-        if (source.lower() in {"sample", "glasses stream", "dashboard"}
+        if (source.lower() in {"sample", "glasses stream", "dashboard", "control room"}
+                or source.rstrip("/") == "http://localhost:8090"
                 or self.resolve_stream(source)
                 or any(source == resource["url"] for resource in self.stream_resources)):
             return None
@@ -144,7 +145,7 @@ class CastProjectorSkill:
             source = arguments.get("source", "sample")
             if set(arguments) - {"source"} or not isinstance(source, str):
                 return "That projector source is not available."
-            if source.lower() in {"glasses stream", "dashboard"}:
+            if source.lower() in {"glasses stream", "dashboard", "control room"}:
                 source = "http://localhost:8090"
             source = self.resolve_stream(source) or source
             return self.tools.start_cast_projector(source)

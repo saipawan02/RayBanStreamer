@@ -1,0 +1,35 @@
+"""New packages reach the prompt and live service inventory without routing edits."""
+
+import json
+import unittest
+from types import SimpleNamespace
+from urllib.request import urlopen
+
+from prompt import SYSTEM_PROMPT, skill_catalog
+from text_input import serve_text_commands
+
+
+class SkillCatalogTests(unittest.TestCase):
+    def test_new_skill_includes_ownership_and_instructions(self):
+        skill = SimpleNamespace(identifier="new_device", description="Measures light",
+                                context="offline", instructions="Read before measuring.",
+                                tool_schemas=[{"name": "new_device_measure"}])
+        catalog = skill_catalog([skill])
+        for value in ("new_device", "Measures light", "offline",
+                      "Read before measuring.", "new_device_measure"):
+            self.assertIn(value, catalog)
+        self.assertNotIn("tonypi", SYSTEM_PROMPT.lower())
+        self.assertNotIn("rospug", SYSTEM_PROMPT.lower())
+
+    def test_service_inventory_and_duplicate_bind(self):
+        agent = SimpleNamespace(skills=[SimpleNamespace(
+            identifier="new_device", tool_schemas=[{"name": "new_device_measure"}],
+        )])
+        with serve_text_commands(agent, port=0) as port:
+            with urlopen(f"http://127.0.0.1:{port}/health") as response:
+                status = json.load(response)
+            self.assertGreater(status["pid"], 0)
+            self.assertEqual(status["skills"][0]["tools"], ["new_device_measure"])
+            with self.assertRaises(RuntimeError):
+                with serve_text_commands(agent, port=port):
+                    self.fail("Duplicate command server started")

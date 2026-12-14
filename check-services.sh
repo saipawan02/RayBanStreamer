@@ -1,5 +1,7 @@
 #!/bin/bash
 # Check status of all streaming services
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG_DIR="$SCRIPT_DIR/logs"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -122,8 +124,8 @@ echo "=================================================="
 echo ""
 echo "View stream:        ffplay rtsp://localhost:8554/glasses"
 echo "Test pattern:       ./project_tools/synthetic_publisher.sh localhost test-passphrase"
-echo "Telemetry logs:     tail -f /tmp/telemetry.log"
-echo "Relay logs:         tail -f /tmp/task8_relay.log"
-echo "Voice Agent logs:   tail -f /tmp/voice_agent.log"
+echo "Telemetry logs:     tail -f $LOG_DIR/telemetry.log"
+echo "Relay logs:         tail -f $LOG_DIR/task8_relay.log"
+echo "Voice Agent logs:   tail -f $LOG_DIR/voice_agent.log"
 echo "MediaMTX logs:      docker logs -f mediamtx"
 echo ""

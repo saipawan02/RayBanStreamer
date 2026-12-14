@@ -3,6 +3,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG_DIR="$SCRIPT_DIR/logs"
+mkdir -p "$LOG_DIR"
 cd "$SCRIPT_DIR"
 
 echo "=================================================="
@@ -105,7 +107,7 @@ else
         --port 8000 \
         --ws-max-size 1048576 \
         --log-level info \
-        > /tmp/telemetry.log 2>&1 &
+        > "$LOG_DIR/telemetry.log" 2>&1 &
 
     TELEMETRY_PID=$!
     echo $TELEMETRY_PID > /tmp/telemetry.pid
@@ -116,10 +118,10 @@ else
     if ps -p $TELEMETRY_PID > /dev/null; then
         echo -e "${GREEN}✓ Telemetry server started (PID: $TELEMETRY_PID)${NC}"
         echo "  WebSocket: ws://localhost:8000/ingest/<session_id>"
-        echo "  Logs: /tmp/telemetry.log"
+        echo "  Logs: $LOG_DIR/telemetry.log"
     else
         echo -e "${RED}✗ Failed to start telemetry server${NC}"
-        cat /tmp/telemetry.log
+        cat "$LOG_DIR/telemetry.log"
         exit 1
     fi
 fi
@@ -145,7 +147,7 @@ if pgrep -f "python.*app_task8.py" > /dev/null; then
     echo -e "${YELLOW}⚠ Relay service already running${NC}"
 else
     nohup python3 app_task8.py \
-        > /tmp/task8_relay.log 2>&1 &
+        > "$LOG_DIR/task8_relay.log" 2>&1 &
 
     RELAY_PID=$!
     echo $RELAY_PID > /tmp/task8_relay.pid
@@ -156,11 +158,11 @@ else
     if ps -p $RELAY_PID > /dev/null; then
         echo -e "${GREEN}✓ Relay service started (PID: $RELAY_PID)${NC}"
         echo "  WebSocket: ws://localhost:8001/media/<session_id>"
-        echo "  Logs: /tmp/task8_relay.log"
+        echo "  Logs: $LOG_DIR/task8_relay.log"
         echo "  Version: app_task8.py (with FFmpeg dual-input fixes)"
     else
         echo -e "${RED}✗ Failed to start relay service${NC}"
-        cat /tmp/task8_relay.log
+        cat "$LOG_DIR/task8_relay.log"
         exit 1
     fi
 fi
@@ -176,11 +178,14 @@ if [ ! -d ".venv" ]; then
     echo "Creating voice-agent virtual environment..."
     python3 -m venv .venv
 fi
-if ! .venv/bin/python -c 'import cv2, vosk, paramiko, jsonschema, langgraph.graph, mcp.server.fastmcp' >/dev/null 2>&1; then
+if ! .venv/bin/python -c 'import cv2, sherpa_onnx, sentencepiece, faster_whisper, paramiko, jsonschema, langgraph.graph, mcp.server.fastmcp' >/dev/null 2>&1; then
     .venv/bin/python -m pip install -q -r requirements.txt
 fi
 
-if [ -f ".env" ] && grep -q '^GEMINI_API_KEY=.' .env; then
+LLM_PROVIDER_VALUE="${LLM_PROVIDER:-$(sed -n 's/^LLM_PROVIDER=//p' .env 2>/dev/null | tail -n 1)}"
+if [ "${LLM_PROVIDER_VALUE,,}" = "qwen" ]; then
+    VOICE_AGENT_CONFIGURED=1
+elif [ -f ".env" ] && grep -q '^GEMINI_API_KEY=.' .env; then
     VOICE_AGENT_CONFIGURED=1
 elif [ -n "${GEMINI_API_KEY:-}" ]; then
     VOICE_AGENT_CONFIGURED=1
@@ -192,20 +197,20 @@ if [ "$VOICE_AGENT_CONFIGURED" -eq 1 ]; then
     if [ -f /tmp/voice_agent.pid ] && ps -p "$(cat /tmp/voice_agent.pid)" > /dev/null 2>&1; then
         echo -e "${YELLOW}⚠ Voice Agent already running${NC}"
     else
-        nohup .venv/bin/python main.py > /tmp/voice_agent.log 2>&1 &
+        nohup .venv/bin/python main.py > "$LOG_DIR/voice_agent.log" 2>&1 &
         VOICE_AGENT_PID=$!
         echo $VOICE_AGENT_PID > /tmp/voice_agent.pid
         sleep 2
         if ps -p "$VOICE_AGENT_PID" > /dev/null 2>&1; then
             echo -e "${GREEN}✓ Voice Agent started (PID: $VOICE_AGENT_PID)${NC}"
-            echo "  Logs: /tmp/voice_agent.log"
+            echo "  Logs: $LOG_DIR/voice_agent.log"
         else
             echo -e "${RED}✗ Voice Agent failed to start${NC}"
-            tail -n 40 /tmp/voice_agent.log
+            tail -n 40 "$LOG_DIR/voice_agent.log"
         fi
     fi
 else
-    echo -e "${YELLOW}⚠ Voice Agent not started: configure GEMINI_API_KEY in voice_agent/.env${NC}"
+    echo -e "${YELLOW}⚠ Voice Agent not started: configure GEMINI_API_KEY or set LLM_PROVIDER=qwen in voice_agent/.env${NC}"
 fi
 echo ""
 

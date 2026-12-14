@@ -34,7 +34,7 @@ class FakeRouter:
         tools = {
             "connect TonyPi": ("connect_tonypi", {}),
             "disconnect TonyPi": ("disconnect_tonypi", {}),
-            "robot status": ("robot_status", {}),
+            "robot status": ("tonypi_status", {}),
             "stand": ("robot_action", {"action": "stand"}),
         }
         if command in tools:
@@ -130,6 +130,15 @@ class AgentTests(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 0.5)
             release.set()
             live_agent.feedback_queue.join()
+
+    def test_long_status_has_a_short_spoken_reply(self):
+        message = ("RoSPug is reachable and online at IP `192.168.1.5:8765`. "
+                   "Here is its live status:\n- **Navigation:** active and localized.\n" * 20)
+        spoken = module.spoken_reply(message)
+        self.assertEqual(spoken, "RoSPug is reachable and online.")
+        self.assertEqual(module.spoken_reply("RoSPug is ready."), "RoSPug is ready.")
+        self.assertEqual(module.spoken_reply("RoSPug did not confirm nav_start: TimeoutError"),
+                         "I couldn't confirm that action. Please try again.")
 
     def test_control_room_text_routes_without_wake_word_or_glasses_session(self):
         router = Mock()

@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_ROOT = ROOT / "project_tools" / "dashboard"
-EVENTS_PATH = ROOT / "data" / "voice-agent-events.jsonl"
+EVENTS_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 TELEMETRY_URL = os.environ.get("TELEMETRY_URL", "http://glasses-telemetry:8000")
 RELAY_URL = os.environ.get("RELAY_URL", "http://glasses-relay:8001")
 MEDIA_API_URL = os.environ.get("MEDIA_API_URL", "http://mediamtx:9997")
@@ -33,7 +33,15 @@ def fetch_json(url: str) -> dict:
         return {"ok": False, "error": str(error)}
 
 
-def read_events(limit: int = 250) -> list[dict]:
+def read_events(limit: int = 1000) -> list[dict]:
+    try:
+        result = fetch_json(f"{AGENT_URL}/events")
+        if result.get("ok") and isinstance(result.get("data", {}).get("events"), list):
+            events = result["data"]["events"][-limit:]
+            if events:
+                return events
+    except (AttributeError, TypeError):
+        pass
     if not EVENTS_PATH.is_file():
         return []
     try:
@@ -86,7 +94,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.serve_static()
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
-        if self.path == "/api/agent/command":
+        if self.path in ("/api/agent/command", "/api/agent/transcript"):
             self.send_agent_command()
             return
         if self.path.startswith("/api/services/"):
@@ -112,7 +120,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
             return
         request = Request(
-            f"{AGENT_URL}/command", data=self.rfile.read(size), method="POST",
+            f"{AGENT_URL}/{'transcript' if self.path.endswith('/transcript') else 'command'}",
+            data=self.rfile.read(size), method="POST",
             headers={"Content-Type": "application/json"},
         )
         try:

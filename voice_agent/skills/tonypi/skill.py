@@ -51,7 +51,7 @@ TOOLS = [
         ("connect_tonypi", "Connect TonyPi's control services; this does not "
          "capture a camera frame."),
         ("disconnect_tonypi", "Stop and disconnect TonyPi"),
-        ("robot_status", "Report only whether TonyPi's control connection is active. "
+        ("tonypi_status", "Report only whether TonyPi's control connection is active. "
          "This tool cannot see the camera or describe a scene."),
     )
 ]
@@ -322,7 +322,7 @@ class TonyPiSkill:
         handlers = {
             "connect_tonypi": self.tools.connect_tonypi,
             "disconnect_tonypi": self.tools.disconnect_tonypi,
-            "robot_status": self.tools.robot_status,
+            "tonypi_status": self.tools.robot_status,
         }
         if name in handlers and not arguments:
             return handlers[name]()

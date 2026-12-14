@@ -1,6 +1,6 @@
 # Voice Agent
 
-The laptop agent decodes the glasses audio track over `rtsp://localhost:8554/glasses`, transcribes it with Vosk, and speaks results through the glasses. Spoken commands begin with **Hey Glasses**. The robot connection stays open across glasses stream restarts until you disconnect or stop the agent.
+The laptop agent decodes the glasses audio track over `rtsp://localhost:8554/glasses`, transcribes it locally with Whisper `base.en`, and speaks results through the glasses. Spoken commands begin with **Hey Glasses**. The robot connection stays open across glasses stream restarts until you disconnect or stop the agent.
 
 In the Control Room, type a command in **Agent activity** and select **Send**. Typed
 commands use the same Gemini workflow and display replies in the page and activity
@@ -18,8 +18,7 @@ stays in memory. Temporary model failures get one retry at the current decision.
 tool is never replayed by that retry. **Hey Glasses, stop** bypasses the normal command queue and Gemini,
 cancels the run, discards older queued commands, and requests a robot stop.
 
-Vosk's default grammar favours the registered phrases. Launch `main.py --open-vocabulary`
-to try freely worded multi-step requests on the glasses. The wake phrase still applies.
+Whisper recognizes freely worded requests. The acoustic wake phrase still applies.
 
 With the camera and voice stream active, point at TonyPi and say **"Hey Glasses, what is this?"** The agent takes a recent frame, asks Gemini to identify the robot and answer, then connects TonyPi. A first **"Hey Glasses, wave"** also identifies and connects before acting. Later commands use the retained connection without another image request. If the image is unclear, the agent says it is unsure and sends no action. A background reader holds only the newest camera frame in memory; an old frame or a frame from another session is rejected.
 
@@ -30,11 +29,11 @@ python3 -m venv voice_agent/.venv
 voice_agent/.venv/bin/pip install -r voice_agent/requirements.txt
 ```
 
-Set `GEMINI_API_KEY` in your shell or the ignored `voice_agent/.env` file. Set `GEMINI_MODEL` to select a model ID (default `gemini-3.5-flash-lite`). `GEMINI_THINKING_LEVEL` defaults to `high`. Shell variables override the file, and `--model` and `--thinking-level` override both. Set `TONYPI_HOST` and `CAST_SINK_NAME` in the same file. The startup log shows the effective model, thinking level, and loaded skills.
+Set `LLM_PROVIDER=gemini` or `LLM_PROVIDER=qwen` in the ignored `voice_agent/.env` file (or shell). Gemini is the default and requires `GEMINI_API_KEY`; `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `GEMINI_THINKING_LEVEL` to `high`. Qwen uses `QWEN_URL` (default `http://192.168.1.2:8080/v1/chat/completions`), `QWEN_MODEL` (default `qwen`), and optional `QWEN_API_KEY`. Set the model ID required by your Qwen server. Shell variables override the file; `--llm-provider` overrides the provider. Set `TONYPI_HOST` and `CAST_SINK_NAME` in the same file. Restart the voice agent after changing provider settings.
 
 For TonyPi SSH, use an authorized key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. The robot's host key must already be in this laptop's `~/.ssh/known_hosts`; see `skills/tonypi/setup.md`. On **connect TonyPi**, the tool opens SSH, runs `cd ~/wtlite && ./strt.sh` if port 8082 is down, and checks the control service before reporting success. On **disconnect TonyPi**, it sends `stand` and closes its SSH connection. The service started by `strt.sh` may remain running after SSH closes.
 
-Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream.
+Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream. Runtime service logs, Cast helper logs, FFmpeg logs, and the Control Room event history are stored under the repository's ignored `logs/` directory.
 
 ```bash
 voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.9
@@ -42,7 +41,7 @@ voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.9
 
 Say **“Hey Glasses, wave”** or **“Hey Glasses, turn left.”** Gemini selects the action using the current camera frame when no robot is connected, and the TonyPi tool connects automatically. Once connected, actions reuse that connection. You can still say **“Hey Glasses, connect TonyPi”** explicitly. Say **“Hey Glasses, stop”** to issue `stand`, or **“Hey Glasses, disconnect TonyPi”** to close the connection. After disconnect, the next unnamed action needs a current camera frame again.
 
-To project the built-in slide, say **“Hey Glasses, project sample”** or **“Hey Glasses, show welcome slide.”** Say **“Hey Glasses, cast TonyPi stream”** to cast TonyPi’s camera feed, or provide a local PDF/file path or HTTP(S) page/stream URL as the Cast skill’s `source`. Say **“Hey Glasses, stop projector”** to end the cast. The projector skill starts `project_tools/cast-projector.ps1` in a dedicated Chrome process and uses the receiver name `DBOD02` by default. Override it with `--projector-sink-name DBOX02` or `CAST_SINK_NAME=DBOX02`. RTSP must be converted to a browser-compatible HTTP/HLS/MJPEG stream first.
+To project the built-in slide, say **“Hey Glasses, project sample”** or **“Hey Glasses, show welcome slide.”** Say **“Hey Glasses, cast TonyPi stream”** to cast TonyPi’s camera feed, or provide a local PDF/file path or HTTP(S) page/stream URL as the Cast skill’s `source`. Say **“Hey Glasses, stop projector”** to end the cast. The projector skill starts `project_tools/cast-projector.ps1` in a dedicated Chrome process and uses the discovered receiver name `DBOD02` by default. Override it with `--projector-sink-name NAME` or `CAST_SINK_NAME=NAME`. RTSP must be converted to a browser-compatible HTTP/HLS/MJPEG stream first.
 
 The helper can also be run directly:
 
@@ -118,6 +117,73 @@ keep the path clear and stop if the object's position or the route is uncertain.
 
 ## Add a skill
 
+## Local speech recognition
+
+`WHISPER_BEAM_SIZE` defaults to 1 for faster greedy decoding (set 5 to compare).
+Silero filters audio at probability 0.6 with a minimum 250 ms speech span before
+decoding; the transcript is no longer primed with robot names. Events include
+`transcription_started` and `transcription_timing`: queue wait, VAD time, inference
+time (including consumption of Whisper's lazy segments), and total time after
+capture. RTF is processing time divided by captured audio duration; values above
+1 mean processing is slower than that audio's duration. These timings exclude
+upstream media delay and browser polling. The test page shows timings per transcript.
+
+For an isolated test, stop the normal voice listener and run
+`.\.venv\Scripts\python.exe main.py --transcription-test` from `voice_agent/`.
+Open `/transcription.html` on the Control Room (port 8090), then start glasses
+audio streaming. Test mode emits final `transcription_test` text and immediate
+`wake_detected` events (green in the UI), transcribes speech without requiring a
+wake phrase, and never routes speech to Gemini or device actions. The dashboard
+event service must remain running. This listener hosts the event feed on port
+8093 and rejects command execution with a test-mode response.
+
+The speech pipeline uses sherpa-onnx keyword spotting for
+`Hey Glasses`, then Whisper `base.en` on CPU with int8 weights. It runs in one
+background worker only after acoustic activation. The small 3.3M keyword model
+listens continuously. In normal agent mode its token timestamps trim earlier
+wake audio from the command capture, with an approximate 80 ms token-boundary
+margin; an older detector without timestamps retains a 250 ms tail. This is
+approximate trimming, so a short wake-word tail may remain to avoid clipping the
+first command word. Wake stripping also remains after transcription. Test mode
+intentionally retains all speech. Whisper accepts command audio, not text.
+Speech capture continues while it transcribes. `Stop robot`
+and `Cancel workflow` use the small detector to interrupt without waiting for Whisper.
+Say the wake phrase before each command. A pause of about 0.8 seconds ends capture;
+capture is capped at 15 seconds. Unfinished audio is discarded on stream reconnect.
+
+Download the English sherpa keyword model
+`sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` from the upstream
+`kws-models` release into `voice_agent/models/`. Download Whisper once with:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8', download_root='models/whisper')"
+```
+
+After download, recognition runs offline. Configure `WHISPER_MODEL`,
+`WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `WAKE_MODEL_DIR`, and
+`SPEECH_START_DELTA_DB` and `SPEECH_RELEASE_DELTA_DB` in `.env` when needed.
+Endpoint detection learns background levels from the lower-energy idle audio over
+about five seconds and freezes that estimate during each command. Speech starts at
+8 dB above background and continues down to 4 dB above background by default.
+This hysteresis reduces toggling near the threshold. A stream reconnect resets the
+estimate. Sudden noise changes during a command can still delay endpoint detection;
+the 15-second capture limit remains in effect. These margins may require tuning.
+Indian-English accuracy and wake false triggers must be measured with real glasses audio.
+
+## Skill package interface
+
+The shared `prompt.py` contains only routing and execution policy. Put device behavior,
+calibration, and completion rules in the package's `skills.md`, with precise tool
+descriptions in `skill.py`. The prompt automatically includes each registered skill's
+instructions, state, and owned tool names. No shared prompt edits or spoken-phrase
+routing rules are needed when adding a package. Use unique device-qualified tool names.
+An optional `description` attribute supplies a capability summary; otherwise the catalog
+uses `visual_description`. Connection state does not remove a skill from the catalog.
+
+Check `GET http://127.0.0.1:8093/health` to see the PID, skills, and tool names of the
+process actually serving Control Room commands. A second server on that port now fails
+startup instead of silently sharing the port or continuing without text input.
+
 Create `skills/<name>/skill.py` with `create_skill(settings, *, dry_run)`. Return an object
 with an `identifier`, `instructions`, `tool_schemas`, `execute(name, arguments)` (returns a
 short spoken result), and `reset()`. Descriptions and schemas tell Gemini how to select the
@@ -126,14 +192,48 @@ Return `ToolFailure(message)` if a failure should end the current run. Long-runn
 can implement `execute_step(name, arguments, cancel)` and check the supplied event before
 doing work and during waits. A connected device skill can expose `emergency_stop()` for
 the priority stop path. Other skills can continue to implement only `execute()`.
-Declare optional `phrases` to teach the Vosk command grammar, using spoken aliases that exist
-in its vocabulary. Restart to load changes. To enable only certain packages, set
+Tool descriptions and skill instructions guide Gemini without a restricted speech grammar.
+Restart to load changes. To enable only certain packages, set
 `VOICE_AGENT_SKILLS=tonypi,cast_projector` to the names you want.
 
 Skills can share camera sources by exposing `stream_resources`, a list of dictionaries
 with `name`, `aliases`, and `url` fields. The agent binds these at startup so the projector
 can resolve commands such as “Hey Glasses, cast the stream from TonyPi” using the robot
 skill's configured host. New providers need no projector-specific URL mapping.
+
+## Phone transcript or audio input
+
+In the Android Stream tab, choose **Camera + transcript (Meta speech)** (the default)
+or **Camera + voice audio (laptop Whisper)** before starting streaming. The selection
+is saved on the phone. Stop streaming before changing it.
+
+Transcript mode starts the DAT speech listener when the camera starts, keeps video
+upload enabled, and sends only final transcripts containing "Hey Glasses" to the
+configured host on port 8090. The phone removes any speech before the wake phrase;
+other transcripts remain on the phone. Every uploaded segment must contain the wake
+phrase, including "Hey Glasses, stop robot".
+The Control Room proxies `/api/agent/transcript` to the loopback agent `/transcript`
+endpoint. This uses the existing dashboard connection, including its USB tunnel.
+Partial and unactivated transcripts remain visible on the phone. The agent logs uploaded text with
+`source: meta_dat`, checks the existing wake gate, and queues activated commands.
+Duplicate IDs are ignored; stale queued commands are discarded. Stop requests
+bypass the normal command queue. Normal requests still use Gemini for tool selection.
+
+Audio mode sends camera audio for laptop keyword spotting and Whisper transcription.
+Transcript mode disables camera PCM upload so the two recognizers do not dispatch
+the same utterance. Keep the full agent and Control Room running in either mode.
+
+## RoSPug configuration
+
+The `rospug` skill uses `ROSPUG_URL` (default `http://192.168.1.5:8765`).
+Its `rospug_health` tool checks `/health`, `rospug_read_skill` reads `/skill.md`,
+and `rospug_list_tools` discovers the robot's tools from the streamable HTTP
+MCP endpoint at `/mcp`. The agent reads the robot's live `/skill.md` for its prompt;
+there is no local RoSPug instructions copy. After discovery, `rospug_call_tool`
+validates arguments against the returned schema and invokes one MCP tool, with
+`robot_status` checks before and after actions. No robot action is retried.
+Add `rospug` to `VOICE_AGENT_SKILLS` if that setting restricts enabled skills,
+then restart the agent. The robot must be reachable from the agent host.
 
 ## Test without moving TonyPi
 

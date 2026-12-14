@@ -250,7 +250,9 @@ async def start_ffmpeg(session_id: str) -> Optional[subprocess.Popen]:
 
     try:
         # Start FFmpeg process with stderr logging
-        stderr_log = f'/tmp/ffmpeg_{session_id}.log'
+        log_dir = Path(__file__).resolve().parents[2] / 'logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stderr_log = str(log_dir / f'ffmpeg_{session_id}.log')
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,

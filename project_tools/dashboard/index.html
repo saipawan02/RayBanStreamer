@@ -19,6 +19,8 @@
     button { border: 1px solid #315270; border-radius: 9px; padding: 8px 12px; color: var(--text); background: #17283e; cursor: pointer; } button:hover { border-color: var(--cyan); background: #1b3854; }
     .status-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; } .status { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: #0b1524; } .status strong { display: block; margin-top: 5px; font-size: 1.05rem; } .status small { color: var(--muted); } .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); }
     .events { grid-column: 1 / -1; } .event-list { max-height: 430px; overflow: auto; } .event { display: grid; grid-template-columns: 90px 110px 1fr; gap: 12px; padding: 11px 2px; border-bottom: 1px solid #1b2a3d; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .82rem; } .event:last-child { border: 0; } .event-time, .event-kind { color: var(--muted); } .event-kind { color: var(--cyan); } .event-data { color: #d8e6f8; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .trace-controls { display: flex; gap: 10px; margin-bottom: 14px; } .trace-controls input { flex: 1; min-width: 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0b1524; }
+    .trace { border: 1px solid var(--line); border-radius: 12px; margin-bottom: 12px; background: #0b1524; overflow: hidden; } .trace > summary { display: flex; gap: 12px; align-items: center; cursor: pointer; padding: 12px 14px; } .trace-title { flex: 1; overflow-wrap: anywhere; font-weight: 650; } .trace-meta { color: var(--muted); font: .76rem ui-monospace, monospace; white-space: nowrap; } .trace-rows { border-top: 1px solid var(--line); padding: 5px 12px; } .trace-row { display: grid; grid-template-columns: 78px minmax(140px, 1fr) minmax(90px, 28%); align-items: start; gap: 10px; border-bottom: 1px solid #1b2a3d; padding: 8px 0; font: .78rem ui-monospace, monospace; } .trace-row:last-child { border: 0; } .trace-row details { min-width: 0; } .trace-row summary { cursor: pointer; color: #d8e6f8; overflow-wrap: anywhere; } .trace-row pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 7px 0 0; color: var(--muted); max-height: 250px; overflow: auto; } .trace-time { color: var(--muted); } .trace-bar { height: 9px; margin-top: 5px; border-radius: 9px; background: #1a2d43; } .trace-bar span { display: block; height: 100%; border-radius: 9px; background: var(--cyan); min-width: 3px; } .trace-row[data-kind="tool_finished"] .trace-bar span { background: var(--green); } .trace-row[data-kind="agent_error"] .trace-bar span { background: var(--red); } .trace-row[data-kind="response"] summary { color: var(--green); }
     .agent-command { margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
     .agent-command label { display: block; margin-bottom: 7px; color: var(--muted); }
     .command-row { display: flex; gap: 8px; }
@@ -53,8 +55,9 @@
       </div><div class="links" style="margin-top:18px"><a href="http://127.0.0.1:8000/docs" target="_blank">Telemetry API</a><a href="http://127.0.0.1:8001/docs" target="_blank">Relay API</a><a href="http://127.0.0.1:8888" target="_blank">MediaMTX HLS</a></div></div>
     </article>
     <article class="panel events">
-      <div class="panel-head"><div><h2>Agent activity</h2><p class="sub">Transcripts, normalized commands, tool calls, and responses</p></div><span id="eventCount" class="sub">0 events</span></div>
+      <div class="panel-head"><div><h2>Agent activity</h2><p class="sub">Command traces, model decisions, tool arguments and results</p></div><span id="eventCount" class="sub">0 events</span></div>
       <div class="panel-body">
+        <p><a href="/transcription.html">Open glasses transcription test</a></p>
         <form id="agentCommand" class="agent-command">
           <label for="commandText">Type a command for the agent</label>
           <div class="command-row">
@@ -63,6 +66,7 @@
           </div>
           <p id="commandReply" class="command-reply" role="status" aria-live="polite"></p>
         </form>
+        <div class="trace-controls"><input id="eventSearch" type="search" placeholder="Search commands, tools, results, and errors" aria-label="Search agent activity"><button id="refreshEvents" type="button">Refresh</button></div>
         <div id="events" class="event-list"><div class="empty">Waiting for agent events…</div></div>
       </div>
     </article>
@@ -166,8 +170,50 @@
     try { const r = await fetch('/api/services', { cache: 'no-store' }); const { services = {} } = await r.json(); for (const [name, state] of Object.entries(services)) { const card = document.querySelector(`[data-service="${name}"]`); const label = card?.querySelector('strong'); if (label) { label.textContent = state; label.className = state === 'running' ? 'ok' : state === 'missing' ? 'bad' : 'warn'; } } } catch {}
   }
   async function refreshEvents() {
-    try { const r = await fetch('/api/events', { cache: 'no-store' }); const { events } = await r.json(); $('eventCount').textContent = `${events.length} events`; $('events').innerHTML = events.length ? events.slice().reverse().map(e => `<div class="event"><span class="event-time">${new Date(e.ts).toLocaleTimeString()}</span><span class="event-kind">${e.kind}</span><span class="event-data">${escapeHtml(JSON.stringify(e.data || {}))}</span></div>`).join('') : '<div class="empty">No events yet. Start the voice agent to populate this timeline.</div>'; } catch {}
+    try { const r = await fetch('/api/events', { cache: 'no-store' }); const { events = [] } = await r.json(); renderEvents(events); } catch {}
   }
+  function renderEvents(events) {
+    const openTraces = new Set([...document.querySelectorAll('.trace[open]')]
+      .map(element => element.dataset.traceId));
+    const openRows = new Set([...document.querySelectorAll('.trace-row details[open]')]
+      .map(element => element.closest('.trace-row').dataset.eventId));
+    const query = $('eventSearch').value.trim().toLowerCase();
+    const traces = new Map(); const other = []; let pendingCommand = null;
+    for (const event of events) {
+      const id = event.data?.run_id;
+      if (event.kind === 'command') { pendingCommand = event; continue; }
+      if (event.kind === 'workflow_started' && id) {
+        traces.set(id, { id, events: pendingCommand ? [pendingCommand, event] : [event] });
+        pendingCommand = null; continue;
+      }
+      if (id && traces.has(id)) traces.get(id).events.push(event);
+      else other.push(event);
+    }
+    if (pendingCommand) other.push(pendingCommand);
+    const groups = [...traces.values()].reverse().filter(group =>
+      !query || JSON.stringify(group.events).toLowerCase().includes(query));
+    const extras = other.slice().reverse().filter(event =>
+      !query || JSON.stringify(event).toLowerCase().includes(query));
+    $('eventCount').textContent = `${events.length} events / ${traces.size} traces`;
+    const traceHtml = groups.map(group => {
+      const first = group.events[0]; const end = group.events.at(-1);
+      const total = Math.max(1, (end.ts || first.ts) - first.ts);
+      const command = group.events.find(e => e.kind === 'command')?.data?.text || 'Agent workflow';
+      const finish = group.events.find(e => e.kind === 'workflow_finished');
+      const rows = group.events.map((e, index) => {
+        const data = e.data || {}; const label = data.tool || data.stage || e.kind;
+        const offset = Math.max(0, ((e.ts - first.ts - (data.duration_ms || 0)) / total) * 100);
+        const width = Math.max(1, Math.min(100 - offset, ((data.duration_ms || 0) / total) * 100));
+        const eventId = `${group.id}:${index}`;
+        return `<div class="trace-row" data-kind="${escapeHtml(e.kind)}" data-event-id="${escapeHtml(eventId)}"><span class="trace-time">${new Date(e.ts).toLocaleTimeString()}</span><details ${openRows.has(eventId) ? 'open' : ''}><summary>${escapeHtml(e.kind)} · ${escapeHtml(String(label))}${data.duration_ms != null ? ` · ${data.duration_ms} ms` : ''}</summary><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre></details><div class="trace-bar"><span style="margin-left:${offset}%;width:${width}%"></span></div></div>`;
+      }).join('');
+      return `<details class="trace" data-trace-id="${escapeHtml(group.id)}" ${openTraces.has(group.id) || (groups.length === 1 && !openTraces.size) ? 'open' : ''}><summary><span class="trace-title">${escapeHtml(command)}</span><span class="trace-meta">${escapeHtml(finish?.data?.outcome || 'running')} · ${(total / 1000).toFixed(1)}s · ${group.events.length} events</span></summary><div class="trace-rows">${rows}</div></details>`;
+    }).join('');
+    const otherHtml = extras.length ? `<details class="trace"><summary><span class="trace-title">Other agent logs</span><span class="trace-meta">${extras.length} events</span></summary><div class="trace-rows">${extras.map(e => `<div class="trace-row" data-kind="${escapeHtml(e.kind)}"><span class="trace-time">${new Date(e.ts).toLocaleTimeString()}</span><details><summary>${escapeHtml(e.kind)}</summary><pre>${escapeHtml(JSON.stringify(e.data || {}, null, 2))}</pre></details></div>`).join('')}</div></details>` : '';
+    $('events').innerHTML = traceHtml + otherHtml || '<div class="empty">No matching agent events.</div>';
+  }
+  $('eventSearch').addEventListener('input', refreshEvents);
+  $('refreshEvents').onclick = refreshEvents;
   $('agentCommand').addEventListener('submit', async (event) => {
     event.preventDefault();
     const input = $('commandText');

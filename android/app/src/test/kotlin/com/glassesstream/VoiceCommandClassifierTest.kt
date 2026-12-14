@@ -12,6 +12,8 @@ class VoiceCommandClassifierTest {
             " Hey Glasses, please   STREAM video! " to VoiceCommand.START_VIDEO,
             "Hey, Glasses, start, video." to VoiceCommand.START_VIDEO,
             "Hey Glasses, start camera stream" to VoiceCommand.START_VIDEO,
+            "Hey Glasses, connect camera stream" to VoiceCommand.START_VIDEO,
+            "Hey glasess, start camera stream" to VoiceCommand.START_VIDEO,
             "Hey Glasses, start voice stream" to VoiceCommand.START_AUDIO,
             "Hey Glasses, stop, streaming." to VoiceCommand.STOP_STREAMING,
             "hey glasses start streaming microphone" to VoiceCommand.START_AUDIO,

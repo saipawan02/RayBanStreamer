@@ -92,7 +92,7 @@ def main() -> int:
     parser.add_argument("--no-speech", action="store_true", help="skip backend test messages")
     args = parser.parse_args()
 
-    log_dir = ROOT / "data" / "live-tests" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_dir = ROOT / "logs" / "live-tests" / datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir.mkdir(parents=True)
     print(f"Logs: {log_dir}", flush=True)
     processes: list[subprocess.Popen] = []
@@ -122,8 +122,8 @@ def main() -> int:
         return subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
 
     try:
-        capture("telemetry.log", ["tail", "-n", "0", "-F", "/tmp/telemetry.log"])
-        capture("relay.log", ["tail", "-n", "0", "-F", "/tmp/task8_relay.log"])
+        capture("telemetry.log", ["tail", "-n", "0", "-F", str(ROOT / "logs" / "telemetry.log")])
+        capture("relay.log", ["tail", "-n", "0", "-F", str(ROOT / "logs" / "task8_relay.log")])
         capture("mediamtx.log", ["docker", "logs", "-f", "--tail", "0", "mediamtx"])
         phone_log = (log_dir / "phone.log").open("w")
         files.append(phone_log)

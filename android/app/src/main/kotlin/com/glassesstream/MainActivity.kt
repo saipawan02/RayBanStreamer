@@ -59,6 +59,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsManager: SettingsManager
     private lateinit var voiceInvocations: VoiceInvocationsManager
     private lateinit var speechManager: SpeechManager
+    private lateinit var transcriptUplink: com.glassesstream.uplink.TranscriptUplink
+    private lateinit var transcriptCue: TranscriptFeedbackTone
+    private val transcriptPreferences by lazy { getSharedPreferences("voice_transport", MODE_PRIVATE) }
+    private var transcriptMode = true
     private var sdkInitialized = false
     private var listenRequested = false
     private var feedbackSpeech: TextToSpeech? = null
@@ -124,6 +128,8 @@ class MainActivity : AppCompatActivity() {
         settingsManager = SettingsManager(this)
         manager = WearablesManager(this, lifecycleScope)
         cameraManager = CameraManager(this, lifecycleScope, Settings.DEFAULT)
+        transcriptMode = true
+        cameraManager.setTranscriptMode(transcriptMode)
 
         lifecycleScope.launch {
             val loadedSettings = settingsManager.settingsFlow.first()
@@ -257,6 +263,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 VoiceCommand.STOP_AUDIO -> {
                     if (cameraManager.stopVoiceStream()) {
+                        transcriptUplink.enabled = true
                         "Stop voice stream heard. Voice capture and upload stopped."
                     } else {
                         "Stop voice stream heard. No voice stream was active."
@@ -264,12 +271,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 VoiceCommand.STOP_VIDEO -> {
                     if (cameraManager.stopCameraStream()) {
-                        "Stop camera stream heard. Camera and audio upload stopped."
+                        "Stop camera stream heard. Camera upload stopped."
                     } else {
                         "Stop camera stream heard. No camera stream was active."
                     }
                 }
                 VoiceCommand.START_AUDIO -> {
+                    transcriptUplink.enabled = false
                     cameraManager.startVoiceStream()
                     "Start voice stream heard. Checking glasses and backend."
                 }
@@ -285,6 +293,17 @@ class MainActivity : AppCompatActivity() {
                 speakFeedback(feedback)
             }
         }
+        val localStreamCommand: (VoiceCommand) -> Boolean = { command ->
+            command == VoiceCommand.START_VIDEO || command == VoiceCommand.START_AUDIO ||
+                command == VoiceCommand.STOP_VIDEO || command == VoiceCommand.STOP_AUDIO
+        }
+        val commandClassifier = VoiceCommandClassifier()
+        transcriptCue = TranscriptFeedbackTone(this, lifecycleScope)
+        transcriptUplink = com.glassesstream.uplink.TranscriptUplink(
+            lifecycleScope,
+            onStatus = { voiceStatus.text = it },
+            onDelivered = { transcriptCue.play() },
+        ).also { it.enabled = true }
         speechManager = SpeechManager(
             lifecycleScope,
             { voiceStatus.text = it },
@@ -292,10 +311,21 @@ class MainActivity : AppCompatActivity() {
                 if (transcript.isNotBlank()) {
                     android.util.Log.i("GlassesTranscript", "source=dat final=$isFinal text=$transcript")
                     transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
+                    if (isFinal && !localStreamCommand(commandClassifier.classify(transcript)) &&
+                        !cameraManager.isVoiceUploading) {
+                        lifecycleScope.launch {
+                            transcriptUplink.send(settingsManager.settingsFlow.first().serverHost, transcript)
+                        }
+                    }
                 }
             },
-            onCommand = handleVoiceCommand,
+            onCommand = { if (localStreamCommand(it)) handleVoiceCommand(it) },
         )
+        lifecycleScope.launch {
+            cameraManager.isStreaming.collect {
+                transcriptUplink.enabled = !cameraManager.isVoiceUploading
+            }
+        }
         cameraManager.onVoiceCommand = handleVoiceCommand
         cameraManager.onStreamingTranscription = { transcript, isFinal ->
             if (transcript.isNotBlank()) {
@@ -331,6 +361,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        })
+        voiceControls.addView(Button(this).apply {
+            text = "Test glasses cue"
+            setOnClickListener { transcriptCue.play() }
         })
         voiceControls.addView(TextView(this).apply { text = "Live transcription" })
         voiceControls.addView(transcriptionText)
@@ -790,22 +824,9 @@ class MainActivity : AppCompatActivity() {
                     }
                     addView(videoSwitch)
 
-                    // Audio Toggle
-                    val audioSwitch = SwitchCompat(context).apply {
-                        text = "🎤 Upload Audio to Server"
-                        textSize = 16f
-                        isChecked = true
-                        setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
-                        setOnCheckedChangeListener { _, isChecked ->
-                            cameraManager.setAudioUploadEnabled(isChecked)
-                            if (isChecked) {
-                                Toast.makeText(context, "Audio upload ON", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "Audio upload OFF", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    addView(audioSwitch)
+                    addView(TextView(context).apply {
+                        text = "Stream commands stay on phone. Other Hey Glasses requests go to laptop as transcripts until voice upload starts."
+                    })
 
                     // IMU Toggle
                     val imuSwitch = SwitchCompat(context).apply {

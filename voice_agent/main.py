@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from agent import MODEL_PATH, GeminiRouter, VoiceAgent, listen_rtsp, load_local_env
+from agent import GeminiRouter, QwenRouter, VoiceAgent, listen_rtsp, load_local_env, record_event
 from skills.registry import load_skills
 from text_input import serve_text_commands
 from vision import FrameCache
@@ -36,6 +36,8 @@ def main() -> int:
     parser.add_argument(
         "--model", default=settings.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     )
+    parser.add_argument("--llm-provider", choices=("gemini", "qwen"),
+                        default=settings.get("LLM_PROVIDER", "gemini").lower())
     parser.add_argument(
         "--thinking-level", choices=("minimal", "low", "medium", "high"),
         default=settings.get("GEMINI_THINKING_LEVEL", "high"),
@@ -51,22 +53,46 @@ def main() -> int:
     parser.add_argument(
         "--text",
         action="append",
-        help="test final transcription without RTSP or Vosk; repeatable",
-    )
-    parser.add_argument(
-        "--open-vocabulary", action="store_true",
-        help="recognize freely worded requests without restricting them to skill phrases",
+        help="test final transcription without RTSP or speech recognition; repeatable",
     )
     parser.add_argument("--image", type=Path, help="JPEG frame for testing visual commands")
+    parser.add_argument("--transcription-test", action="store_true",
+                        help="Transcribe all glasses speech and report wakes without executing commands")
     args = parser.parse_args()
     settings.update(TONYPI_HOST=args.robot_host, CAST_SINK_NAME=args.projector_sink_name)
     skills = []
     frame_cache = None
     try:
-        router = GeminiRouter(settings.get("GEMINI_API_KEY", ""), args.model, args.thinking_level)
+        if args.transcription_test:
+            from speech import WakeWhisper
+            from agent import _listen_audio
+            settings["TRANSCRIPTION_TEST"] = "1"
+            speech = WakeWhisper(settings, record_event)
+            record_event("transcription_test_status", {"state": "ready"})
+            print("Transcription test ready: no commands will execute.", flush=True)
+            try:
+                from types import SimpleNamespace
+                test_agent = SimpleNamespace(
+                    skills=[], handle_text=lambda text: "Transcription test mode: commands disabled.",
+                    speech_mode="transcription_test", speech_backend="wake_whisper",
+                    speech_model=speech.model_name,
+                )
+                with serve_text_commands(test_agent):
+                    _listen_audio(None, speech=speech)
+            finally:
+                speech.close()
+            return 0
+        if args.llm_provider == "qwen":
+            router = QwenRouter(settings.get("QWEN_URL", "http://192.168.1.2:8080/v1/chat/completions"),
+                                settings.get("QWEN_MODEL", "qwen"), settings.get("QWEN_API_KEY", ""))
+        else:
+            router = GeminiRouter(settings.get("GEMINI_API_KEY", ""), args.model, args.thinking_level)
         skills = load_skills(settings, dry_run=args.dry_run)
-        print(f"Gemini model={router.model} thinking={router.thinking_level}; "
+        print(f"{args.llm_provider} model={router.model} thinking={router.thinking_level}; "
               f"skills={', '.join(skill.identifier for skill in skills)}", flush=True)
+        record_event("agent_log", {"level": "info", "message": "Voice agent started",
+                                   "provider": args.llm_provider, "model": router.model,
+                                   "skills": [skill.identifier for skill in skills]})
         frame_capture = (lambda session_id: args.image.read_bytes()) if args.image else None
         if not args.text and not args.image:
             frame_cache = FrameCache()
@@ -80,7 +106,7 @@ def main() -> int:
                 agent.handle_transcript(text)
         else:
             with serve_text_commands(agent):
-                listen_rtsp(agent, MODEL_PATH, open_vocabulary=args.open_vocabulary)
+                listen_rtsp(agent)
     except (ValueError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1

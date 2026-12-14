@@ -1,0 +1,1 @@
+"""RoSPug robot skill."""

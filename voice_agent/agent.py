@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 from jsonschema import Draft202012Validator
 
-from prompt import SYSTEM_PROMPT
+from prompt import SYSTEM_PROMPT, skill_catalog
 from skills.registry import index_tools
 from vision import capture_frame
 from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResult, TransientModelError
@@ -27,8 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RTSP_URL = "rtsp://localhost:8554/glasses"
 RELAY_URL = "http://localhost:8001"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
-MODEL_PATH = ROOT / "android/app/src/main/assets/model-en-us"
-EVENT_LOG_PATH = ROOT / "data" / "voice-agent-events.jsonl"
+EVENT_LOG_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
 WAKE_START = re.compile(r"^(?:hey|he)[\s,!.?]*$", re.IGNORECASE)
 GLASSES_PREFIX = re.compile(r"^glasses\b[\s,!.?]*", re.IGNORECASE)
@@ -79,6 +78,26 @@ def record_event(kind: str, data: dict[str, Any]) -> None:
         pass
 
 
+def trace_value(value: Any) -> Any:
+    """Keep readable tool data while excluding credentials and binary payloads."""
+    if isinstance(value, bytes):
+        return {"binary_bytes": len(value)}
+    if isinstance(value, (ToolImageResult, ToolFramesResult)):
+        if isinstance(value, ToolImageResult):
+            return {"text": value.text, "image_bytes": len(value.jpeg)}
+        return {"text": value.text, "frames": [
+            {"label": label, "image_bytes": len(jpeg)} for label, jpeg in value.frames]}
+    if isinstance(value, dict):
+        return {key: "[redacted]" if re.search(
+            r"password|secret|token|api.?key|authorization", str(key), re.I,
+        ) else trace_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [trace_value(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 class GeminiError(RuntimeError):
     """A routing failure with a short message suitable for spoken feedback."""
 
@@ -89,6 +108,35 @@ class TransientGeminiError(GeminiError, TransientModelError):
 
 class CameraUnavailable(RuntimeError):
     """A recent frame could not be acquired for the active glasses."""
+
+
+def spoken_reply(message: str, limit: int = 180) -> str:
+    """Speak the task outcome, leaving detailed tool output in the activity log."""
+    plain = re.sub(
+        r"\bat IP\s+`?(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?`?", "", message,
+        flags=re.IGNORECASE,
+    )
+    plain = re.sub(r"https?://\S+|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", "", plain)
+    plain = re.sub(r"[`*_#]", "", plain)
+    plain = re.sub(r"\b[a-z]+(?:_[a-z]+)+\b", "the action", plain)
+    plain = re.sub(r"\s*[-•]\s+", "; ", plain)
+    plain = " ".join(plain.split()).strip(" ,;:")
+    plain = re.sub(r"\s+([.!?])", r"\1", plain)
+    if re.search(r"\b(?:TimeoutError|HTTP Error|Traceback|urlopen error)\b", plain):
+        return "I couldn't confirm that action. Please try again."
+    first = re.split(r"(?<=[.!?])\s+", plain, maxsplit=1)[0]
+    first = first.split("; ", 1)[0].strip(" ,;:")
+    if not first:
+        return "I couldn't confirm the result."
+    if len(first) <= limit:
+        return first if first[-1] in ".!?" else first + "."
+    cut = first[:limit - 1].rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:") + "."
+
+
+def visual_skill(skill) -> bool:
+    return bool(getattr(skill, "visually_identifiable", False)
+                or getattr(skill, "vision_tools", ()))
 
 
 class GeminiRouter:
@@ -107,7 +155,7 @@ class GeminiRouter:
         recent_view: str | None = None, glasses_available: bool = True,
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in skills if getattr(skill, "vision_tools", ())]
+        visual = [skill.identifier for skill in skills if visual_skill(skill)]
         if visual and (glasses_available or frame is not None):
             tools.append({
                 "type": "function",
@@ -124,19 +172,14 @@ class GeminiRouter:
                     "description": "Read a fresh frame from the user's glasses camera.",
                     "parameters": {"type": "object", "properties": {}},
                 })
-        descriptions = "\n".join(
-            f"{skill.identifier}: {getattr(skill, 'visual_description', '')}\n"
-            f"State: {getattr(skill, 'context', 'available')}\n"
-            f"{skill.instructions}"
-            for skill in skills
-        )
+        descriptions = skill_catalog(skills)
         streams = ", ".join(
             resource["name"] for skill in skills
             for resource in getattr(skill, "stream_resources", ()) if resource.get("name")
         )
         prompt = (
             f"{SYSTEM_PROMPT}\n\n"
-            f"Connected device: {connected or 'none'}.\n"
+            f"Active visual device: {connected or 'none'}.\n"
             f"Most recent camera viewpoint: {recent_view or 'none'}. "
             "This identifies the source of the previous view, not a current image.\n"
             f"Glasses camera available: {glasses_available}.\n"
@@ -193,6 +236,142 @@ class GeminiRouter:
         )
         return {"answer": reply} if reply else None
 
+
+class QwenRouter(GeminiRouter):
+    """OpenAI-compatible chat completions with the same workflow contract."""
+
+    def __init__(self, url: str, model: str, api_key: str = ""):
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("QWEN_URL must be an HTTP(S) chat completions URL")
+        self.url = url
+        self.model = model
+        self.api_key = api_key
+        self.thinking_level = "provider default"
+
+    @staticmethod
+    def _parts(parts: list[dict]) -> list[dict]:
+        converted = []
+        for part in parts:
+            if part.get("type") == "text":
+                converted.append({"type": "text", "text": part["text"]})
+            elif part.get("type") == "image":
+                converted.append({"type": "image_url", "image_url": {
+                    "url": f"data:{part.get('mime_type', 'image/jpeg')};base64,{part['data']}"
+                }})
+        return converted
+
+    def route(
+        self, command: str, skills, *, connected: str | None, frame: bytes | None,
+        history: list[dict] | None = None, timeout: float = 30,
+        recent_view: str | None = None, glasses_available: bool = True,
+    ) -> dict | None:
+        tools = [schema for skill in skills for schema in skill.tool_schemas]
+        visual = [skill.identifier for skill in skills if visual_skill(skill)]
+        if visual and (glasses_available or frame is not None):
+            tools.append({"type": "function", "name": "identify_device",
+                          "description": "Answer an identification question about one clearly visible registered device.",
+                          "parameters": {"type": "object", "properties": {
+                              "target": {"type": "string", "enum": visual},
+                              "answer": {"type": "string"}}, "required": ["target", "answer"]}})
+            if glasses_available:
+                tools.append({"type": "function", "name": "request_camera_view",
+                              "description": "Read a fresh frame from the user's glasses camera.",
+                              "parameters": {"type": "object", "properties": {}}})
+        streams = ", ".join(resource["name"] for skill in skills
+                            for resource in getattr(skill, "stream_resources", ())
+                            if resource.get("name"))
+        prompt = (f"{SYSTEM_PROMPT}\n\nActive visual device: {connected or 'none'}.\n"
+                  f"Most recent camera viewpoint: {recent_view or 'none'}. "
+                  "This identifies the source of the previous view, not a current image.\n"
+                  f"Glasses camera available: {glasses_available}.\n"
+                  f"Published stream names: {streams or 'none'}.\n"
+                  f"Registered skills:\n{skill_catalog(skills)}")
+        if not history:
+            content = [{"type": "text", "text": command}]
+            if frame is not None:
+                content.append({"type": "image", "data": base64.b64encode(frame).decode(),
+                                "mime_type": "image/jpeg"})
+            history = [{"type": "user_input", "content": content}]
+        messages: list[dict] = [{"role": "system", "content": prompt}]
+        for item in history:
+            kind = item.get("type")
+            if kind == "user_input":
+                parts = self._parts(item["content"])
+                content = (" ".join(part["text"] for part in parts)
+                           if all(part["type"] == "text" for part in parts) else parts)
+                messages.append({"role": "user", "content": content})
+            elif kind == "model_output":
+                messages.append({"role": "assistant", "content": " ".join(
+                    part["text"] for part in item.get("content", []) if part.get("type") == "text")})
+            elif kind == "function_call":
+                tool_call = {
+                    "id": item["id"], "type": "function", "function": {
+                        "name": item["name"], "arguments": json.dumps(item["arguments"]),
+                    }}
+                if messages[-1].get("role") == "assistant" and "tool_calls" in messages[-1]:
+                    messages[-1]["tool_calls"].append(tool_call)
+                else:
+                    messages.append({"role": "assistant", "content": None,
+                                     "tool_calls": [tool_call]})
+            elif kind == "function_result":
+                parts = self._parts(item["result"])
+                text_parts = [part["text"] for part in parts if part["type"] == "text"]
+                images = [part for part in parts if part["type"] == "image_url"]
+                messages.append({"role": "tool", "tool_call_id": item["call_id"],
+                                 "content": " ".join(text_parts)})
+                if images:
+                    messages.append({"role": "user", "content": [
+                        {"type": "text", "text": "Fresh tool camera view:"}, *images]})
+        payload = {"model": self.model, "messages": messages, "stream": False,
+                   "tools": [{"type": "function", "function": {
+                       "name": tool["name"], "description": tool["description"],
+                       "parameters": tool["parameters"]}} for tool in tools]}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = Request(self.url, data=json.dumps(payload).encode(), method="POST",
+                          headers=headers)
+        try:
+            with urlopen(request, timeout=max(0.1, min(timeout, 90))) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            server_detail = error.read(2048).decode("utf-8", errors="replace").strip()
+            server_detail = server_detail.encode("ascii", errors="replace").decode("ascii")
+            detail = f"Qwen returned HTTP {error.code}: {server_detail[:400]}" if server_detail else f"Qwen returned HTTP {error.code}."
+            if error.code in {429, 502, 503, 504}:
+                raise TransientGeminiError(detail) from error
+            raise GeminiError(detail) from error
+        except TimeoutError as error:
+            raise TransientGeminiError("Qwen took too long to respond.") from error
+        except (OSError, URLError) as error:
+            raise GeminiError("I could not reach Qwen. Check QWEN_URL and the network.") from error
+        except ValueError as error:
+            raise GeminiError("Qwen returned an unreadable response.") from error
+        choices = result.get("choices") or []
+        if not choices:
+            raise GeminiError("Qwen returned no choices.")
+        message = choices[0].get("message") or {}
+        calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+            except ValueError as error:
+                raise GeminiError("Qwen returned invalid tool arguments.") from error
+            if not call.get("id") or not isinstance(arguments, dict):
+                raise GeminiError("Qwen returned an invalid tool call.")
+            calls.append({"type": "function_call", "id": call["id"],
+                          "name": function.get("name"), "arguments": arguments})
+        if calls:
+            continuation = [*history, *calls]
+            if len(calls) == 1:
+                return {**calls[0], "history": continuation}
+            return {"calls": calls, "history": continuation}
+        answer = message.get("content") or ""
+        if isinstance(answer, list):
+            answer = " ".join(part.get("text", "") for part in answer if isinstance(part, dict))
+        return {"answer": answer} if answer else None
+
 class VoiceAgent:
     def __init__(
         self, router: GeminiRouter, skills, *, feedback: bool = True,
@@ -207,6 +386,7 @@ class VoiceAgent:
             if bind is not None:
                 bind(self.skills)
         self.skill = self.skills[0] if len(self.skills) == 1 else None
+        self.active_visual_device: str | None = None
         self.recent_view: str | None = None
         self.recent_view_at = 0.0
         self.frame_capture = frame_capture
@@ -214,11 +394,6 @@ class VoiceAgent:
         self.feedback_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=8)
         if feedback:
             threading.Thread(target=self._deliver_feedback, daemon=True).start()
-        phrases = [phrase for skill in self.skills for phrase in getattr(skill, "phrases", ())]
-        phrases += [*VISUAL_COMMANDS, *sorted(STOP_COMMANDS)]
-        self.speech_phrases = list(dict.fromkeys([
-            "hey glasses", *phrases, *(f"hey glasses {phrase}" for phrase in phrases),
-        ]))
         self.session_id: str | None = None
         self.wake_until = 0.0
         self.wake_prefix_until = 0.0
@@ -228,6 +403,7 @@ class VoiceAgent:
         self._active_cancel: threading.Event | None = None
         self._command_epoch = 0
         self._stop_pending = False
+        self._trace_run_id: str | None = None
 
     def _refresh_session(self) -> None:
         try:
@@ -237,6 +413,7 @@ class VoiceAgent:
         current = sessions[0] if len(sessions) == 1 else None
         if current != self.session_id:
             self.session_id = current
+            self.active_visual_device = None
             self.recent_view = None
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
@@ -246,7 +423,7 @@ class VoiceAgent:
         if not audio or not self.feedback or not self.session_id:
             return
         try:
-            self.feedback_queue.put_nowait((self.session_id, message))
+            self.feedback_queue.put_nowait((self.session_id, spoken_reply(message)))
         except queue.Full:
             print("Glasses feedback queue full; dropping reply", flush=True)
 
@@ -269,15 +446,23 @@ class VoiceAgent:
             with urlopen(request, timeout=50) as response:
                 result = json.load(response)
             print(f"Glasses feedback: {result.get('status', 'unknown')}", flush=True)
+            record_event("agent_log", {"level": "info", "stage": "feedback",
+                                       "status": result.get("status", "unknown")})
         except (HTTPError, URLError, TimeoutError, ValueError) as error:
             print(f"Glasses feedback failed: {error}", flush=True)
+            record_event("agent_error", {"stage": "feedback", "message": str(error)})
 
     def _execute(
         self, skill, name: str, arguments: dict, cancel: threading.Event,
+        call_id: str | None = None,
     ) -> str | ToolImageResult | ToolFramesResult:
         self.skill = skill
-        record_event("tool_call", {"skill": skill.identifier, "tool": name})
+        trace = {"run_id": self._trace_run_id, "call_id": call_id, "skill": skill.identifier,
+                 "tool": name, "arguments": trace_value(arguments)}
+        record_event("tool_call", trace)
         started = time.monotonic()
+        result = None
+        failure = None
         try:
             if cancel.is_set():
                 return ToolFailure("Workflow stopped.")
@@ -290,9 +475,13 @@ class VoiceAgent:
                 self.recent_view = skill.identifier
                 self.recent_view_at = time.monotonic()
             return result
+        except Exception as error:
+            failure = {"type": type(error).__name__, "message": str(error)}
+            raise
         finally:
             record_event("tool_finished", {
-                "skill": skill.identifier, "tool": name,
+                **trace, "result": trace_value(result), "error": trace_value(failure),
+                "status": "error" if failure else "failed" if isinstance(result, ToolFailure) else "ok",
                 "duration_ms": round((time.monotonic() - started) * 1000),
             })
 
@@ -303,8 +492,12 @@ class VoiceAgent:
             raise CameraUnavailable(str(error)) from error
 
     def _connected_device(self) -> str | None:
+        if self.active_visual_device and any(
+            skill.identifier == self.active_visual_device and skill.connected for skill in self.skills
+        ):
+            return self.active_visual_device
         return next((skill.identifier for skill in self.skills
-                     if getattr(skill, "vision_tools", ()) and skill.connected), None)
+                     if visual_skill(skill) and skill.connected), None)
 
     def _dispatch(
         self, command: str, command_text: str, cancel: threading.Event, *, from_glasses: bool,
@@ -319,8 +512,13 @@ class VoiceAgent:
             command in getattr(skill, "vision_phrases", ()) for skill in self.skills
         )):
             frame = self._camera_frame()
+        def emit(kind: str, data: dict) -> None:
+            if kind == "workflow_started":
+                self._trace_run_id = data["run_id"]
+            record_event(kind, trace_value({**data, "run_id": data.get("run_id", self._trace_run_id)}))
+
         return self.flow.run(
-            cancel=cancel, frame=frame, emit=record_event,
+            cancel=cancel, frame=frame, emit=emit,
             completion_required=lambda: any(
                 getattr(skill, "needs_visual_completion", False) for skill in self.skills
             ),
@@ -363,12 +561,15 @@ class VoiceAgent:
                 return ToolFailure("I couldn't get a fresh camera view."), None
         if name == "identify_device" and frame:
             skill = next((skill for skill in self.skills if skill.identifier == arguments.get("target")
-                          and getattr(skill, "vision_tools", ())), None)
+                          and visual_skill(skill)), None)
             answer = arguments.get("answer")
             if skill and isinstance(answer, str):
                 if skill.connected:
+                    self.active_visual_device = skill.identifier
                     return answer[:160], None
                 connection = skill.start()
+                if skill.connected:
+                    self.active_visual_device = skill.identifier
                 result = f"{answer[:160]} {connection}" if skill.connected else ToolFailure(connection)
                 return result, None
         if not isinstance(name, str) or name not in self.tools:
@@ -389,7 +590,7 @@ class VoiceAgent:
         check = getattr(skill, "validate_request", None)
         if check and (message := check(name, arguments, command_text)):
             return ToolFailure(message), None
-        result = self._execute(skill, name, arguments, cancel)
+        result = self._execute(skill, name, arguments, cancel, decision.get("id"))
         if isinstance(result, ToolImageResult):
             return result.text, result.jpeg
         if isinstance(result, ToolFramesResult):
@@ -512,6 +713,7 @@ class VoiceAgent:
             self.last_command, self.last_at = command, now
         print(f"COMMAND: {command}", flush=True)
         record_event("command", {"text": command, "source": source})
+        self._trace_run_id = None
         started = time.monotonic()
         try:
             message = self._dispatch(command, command_text, cancel, from_glasses=from_glasses)
@@ -533,32 +735,41 @@ class VoiceAgent:
         else:
             self._speak(message, audio=from_glasses)
         record_event("response", {
-            "text": message, "source": source, "duration_ms": round((time.monotonic() - started) * 1000),
+            "run_id": self._trace_run_id, "text": message, "source": source,
+            "duration_ms": round((time.monotonic() - started) * 1000),
         })
+        self._trace_run_id = None
         return message
 
 
-def listen_rtsp(agent: VoiceAgent, model_path: Path, *, open_vocabulary: bool = False) -> None:
+def listen_rtsp(agent: VoiceAgent) -> None:
+    from speech import WakeWhisper
     try:
-        from vosk import KaldiRecognizer, Model, SetLogLevel
-    except ImportError as error:
+        speech = WakeWhisper(load_local_env(), record_event)
+    except Exception as error:
         raise RuntimeError(
-            "Install voice_agent/requirements.txt in a Python virtual environment"
+            "Local speech models could not load. Download the keyword and Whisper models "
+            "as described in voice_agent/README.md. "
+            f"Cause: {type(error).__name__}"
         ) from error
-    if not model_path.is_dir():
-        raise RuntimeError(f"Speech model missing: {model_path}")
-    SetLogLevel(-1)
-    model = Model(str(model_path))
-    grammar = json.dumps([
-        phrase for phrase in agent.speech_phrases
-        if all(model.vosk_model_find_word(word) >= 0 for word in phrase.split())
-    ] + ["[unk]"])
+    print(f"Speech: local keyword spotting + Whisper {speech.model_name}", flush=True)
+    agent.speech_backend = "wake_whisper"
+    agent.speech_model = speech.model_name
+    try:
+        _listen_audio(agent, speech=speech)
+    finally:
+        speech.close()
+
+
+def _listen_audio(agent, *, speech):
     utterances: queue.Queue[tuple[str, float, int]] = queue.Queue(maxsize=4)
     last_wait_notice = 0.0
 
     def submit_transcript(text: str) -> None:
         print(f"TRANSCRIPT: {text}", flush=True)
         record_event("transcript", {"text": text, "final": True})
+        if agent is None:
+            return
         command = agent.command_from_transcript(text)
         if command is None:
             return
@@ -612,10 +823,7 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path, *, open_vocabulary: bool = 
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
-        recognizer = (
-            KaldiRecognizer(model, 16000) if open_vocabulary
-            else KaldiRecognizer(model, 16000, grammar)
-        )
+        speech.reset()
         audio_started = False
         try:
             assert process.stdout is not None
@@ -629,17 +837,12 @@ def listen_rtsp(agent: VoiceAgent, model_path: Path, *, open_vocabulary: bool = 
                     audio_started = True
                     print("Receiving glasses audio.", flush=True)
                     record_event("agent_status", {"audio": "receiving"})
-                if recognizer.AcceptWaveform(audio):
-                    text = json.loads(recognizer.Result()).get("text", "")
-                    if text:
-                        submit_transcript(text)
+                for text in speech.feed(audio):
+                    submit_transcript(text)
         finally:
             if process.poll() is None:
                 process.terminate()
             process.wait()
             if audio_started:
                 record_event("agent_status", {"audio": "disconnected"})
-            final_text = json.loads(recognizer.FinalResult()).get("text", "")
-            if final_text:
-                submit_transcript(final_text)
         time.sleep(2)

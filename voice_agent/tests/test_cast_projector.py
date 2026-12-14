@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import agent as agent_module
 from skills.cast_projector.skill import CastProjectorSkill
+from skills.cast_projector.tools import CastProjectorTools
 from skills.tonypi.skill import TonyPiSkill
 
 
@@ -81,6 +82,12 @@ class ProjectorTests(unittest.TestCase):
             self.assertEqual(self.agent.handle_transcript("Hey Glasses, show my glasses feed"), "started")
             cast.assert_called_once_with("http://localhost:8090")
 
+    def test_model_selected_control_room_url_is_accepted(self):
+        self.select_tool("start_cast_projector", {"source": "http://localhost:8090"})
+        with patch.object(self.projector.tools, "start_cast_projector", return_value="started") as cast:
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, cast control room"), "started")
+            cast.assert_called_once_with("http://localhost:8090")
+
     def test_stream_phrasing_resolves_from_provider_configuration(self):
         robot = TonyPiSkill("192.168.1.77", dry_run=True)
         self.projector.bind_skills([robot, self.projector])
@@ -102,6 +109,28 @@ class ProjectorTests(unittest.TestCase):
         self.projector.bind_skills([provider, self.projector])
         self.assertEqual(self.projector.resolve_stream("the stream from bench camera"),
                          "http://192.168.1.80/live")
+
+    def test_new_cast_stops_previous_cast_before_starting(self):
+        tools = CastProjectorTools(dry_run=True)
+        previous = MagicMock()
+        previous.poll.return_value = None
+        tools.process = previous
+        tools.source = "previous page"
+        reply = tools.start_cast_projector("sample")
+        previous.stdin.write.assert_called_once_with("\n")
+        previous.wait.assert_called_once_with(timeout=8)
+        self.assertIsNone(tools.process)
+        self.assertEqual(tools.source, "")
+        self.assertIn("would cast sample", reply)
+
+    def test_invalid_replacement_keeps_previous_cast(self):
+        tools = CastProjectorTools(dry_run=True)
+        previous = MagicMock()
+        previous.poll.return_value = None
+        tools.process = previous
+        self.assertIn("not found", tools.start_cast_projector("missing-source.pdf"))
+        previous.stdin.write.assert_not_called()
+        self.assertIs(tools.process, previous)
 
 
 if __name__ == "__main__":
