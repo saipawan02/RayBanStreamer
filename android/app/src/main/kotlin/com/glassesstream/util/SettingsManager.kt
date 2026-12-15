@@ -8,12 +8,12 @@ import com.glassesstream.model.Settings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
+
 /**
  * Manages app settings persistence using DataStore
  */
 class SettingsManager(private val context: Context) {
-
-    private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
     companion object {
         private val SERVER_HOST = stringPreferencesKey("server_host")

@@ -11,6 +11,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -62,14 +63,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var transcriptUplink: com.glassesstream.uplink.TranscriptUplink
     private lateinit var transcriptCue: TranscriptFeedbackTone
     private val transcriptPreferences by lazy { getSharedPreferences("voice_transport", MODE_PRIVATE) }
+    private var backendSpeechOnPhone = false
     private var transcriptMode = true
     private var sdkInitialized = false
     private var listenRequested = false
     private var feedbackSpeech: TextToSpeech? = null
     private var feedbackSpeechReady = false
     private val backendPlayers = mutableMapOf<String, MediaPlayer>()
+    private val backendEnhancers = mutableMapOf<String, LoudnessEnhancer>()
     private val backendPlaybackTimeouts = mutableMapOf<String, Runnable>()
     private val backendMessageLengths = mutableMapOf<String, Int>()
+    private val backendPhoneRequests = mutableSetOf<String>()
     private val backendScoRequests = mutableSetOf<String>()
     private val backendWaitingForSco = mutableMapOf<String, Runnable>()
     private var backendScoConnected = false
@@ -126,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         registerReceiver(backendScoReceiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
 
         settingsManager = SettingsManager(this)
+        backendSpeechOnPhone = transcriptPreferences.getBoolean("backend_speech_on_phone", false)
         manager = WearablesManager(this, lifecycleScope)
         cameraManager = CameraManager(this, lifecycleScope, Settings.DEFAULT)
         transcriptMode = true
@@ -188,7 +193,7 @@ class MainActivity : AppCompatActivity() {
                     Log.i("BackendSpeech", "Synthesis completed")
                     runOnUiThread {
                         val id = utteranceId.removePrefix("backend:")
-                        playWhenScoReady(id)
+                        if (id in backendPhoneRequests) playBackendSpeech(id) else playWhenScoReady(id)
                     }
                 }
             }
@@ -214,11 +219,13 @@ class MainActivity : AppCompatActivity() {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                         it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                 }
-                if (!feedbackSpeechReady || !bluetoothOutput) {
-                    backendSpeechStatus.text = "Backend speech unavailable: glasses audio route or TTS missing"
+                val playOnPhone = backendSpeechOnPhone
+                if (!feedbackSpeechReady || (!playOnPhone && !bluetoothOutput)) {
+                    backendSpeechStatus.text = "Backend speech unavailable: output or TTS missing"
                     cameraManager.reportSpeakResult(id, "failed")
                 } else {
-                    if (cameraManager.isCameraStreaming) {
+                    if (playOnPhone) backendPhoneRequests.add(id)
+                    if (!playOnPhone && cameraManager.isCameraStreaming) {
                         try {
                             backendScoReleaseTask?.let { backendHandler.removeCallbacks(it) }
                             backendScoReleaseTask = null
@@ -370,6 +377,26 @@ class MainActivity : AppCompatActivity() {
         voiceControls.addView(transcriptionText)
         voiceControls.addView(commandFeedback)
         voiceControls.addView(voiceStreamStatus)
+        voiceControls.addView(TextView(this).apply { text = "Agent response audio" })
+        val speechOutputGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val glassesOption = RadioButton(this).apply {
+            id = android.view.View.generateViewId()
+            text = "Glasses speaker"
+        }
+        val phoneOption = RadioButton(this).apply {
+            id = android.view.View.generateViewId()
+            text = "Phone speaker"
+        }
+        speechOutputGroup.addView(glassesOption)
+        speechOutputGroup.addView(phoneOption)
+        speechOutputGroup.check(if (backendSpeechOnPhone) phoneOption.id else glassesOption.id)
+        speechOutputGroup.setOnCheckedChangeListener { _, checkedId ->
+            backendSpeechOnPhone = checkedId == phoneOption.id
+            transcriptPreferences.edit().putBoolean("backend_speech_on_phone", backendSpeechOnPhone).apply()
+        }
+        voiceControls.addView(speechOutputGroup)
         voiceControls.addView(backendSpeechStatus)
         voiceControls.addView(Button(this).apply {
             text = "Stop listening and streaming"
@@ -504,6 +531,8 @@ class MainActivity : AppCompatActivity() {
         backendScoReleaseTask = null
         backendPlayers.values.forEach { it.release() }
         backendPlayers.clear()
+        backendEnhancers.values.forEach { it.release() }
+        backendEnhancers.clear()
         if (backendPreviousAudioMode != null) {
             restoreBackendAudioRoute()
         }
@@ -531,8 +560,12 @@ class MainActivity : AppCompatActivity() {
     private fun playBackendSpeech(id: String) {
         val audioManager = getSystemService(AudioManager::class.java)
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val useSco = id in backendScoRequests || audioManager.mode == AudioManager.MODE_IN_COMMUNICATION
-        val output = if (useSco) {
+        val usePhone = id in backendPhoneRequests
+        val useSco = !usePhone && (id in backendScoRequests ||
+            audioManager.mode == AudioManager.MODE_IN_COMMUNICATION)
+        val output = if (usePhone) {
+            outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        } else if (useSco) {
             outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
         } else {
             outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
@@ -565,9 +598,21 @@ class MainActivity : AppCompatActivity() {
             }
             backendPlayers[id] = player
             player.prepare()
+            if (usePhone) {
+                try {
+                    backendEnhancers[id] = LoudnessEnhancer(player.audioSessionId).apply {
+                        setTargetGain(1_500)
+                        enabled = true
+                    }
+                    Log.i("BackendSpeech", "Phone speech gain enabled at 15 dB")
+                } catch (error: RuntimeException) {
+                    Log.w("BackendSpeech", "Phone speech gain unavailable", error)
+                }
+            }
             player.start()
             Log.i("BackendSpeech", "Preferred output=${output.type}, routed=${player.routedDevice?.type}")
-            backendSpeechStatus.text = "Playing backend message on glasses"
+            backendSpeechStatus.text = if (usePhone) "Playing backend message on phone"
+                else "Playing backend message on glasses"
             val timeout = Runnable {
                 if (backendPlayers[id] === player) {
                     Log.w("BackendSpeech", "Bluetooth playback timed out")
@@ -579,6 +624,7 @@ class MainActivity : AppCompatActivity() {
             backendHandler.postDelayed(timeout, durationMs.coerceIn(12_000, 35_000))
         } catch (error: Exception) {
             Log.e("BackendSpeech", "Could not play on Bluetooth output", error)
+            backendEnhancers.remove(id)?.release()
             backendPlayers.remove(id)?.release() ?: player.release()
             finishBackendSpeech(id, false)
         }
@@ -588,6 +634,8 @@ class MainActivity : AppCompatActivity() {
         backendWaitingForSco.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendPlaybackTimeouts.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendMessageLengths.remove(id)
+        backendPhoneRequests.remove(id)
+        backendEnhancers.remove(id)?.release()
         backendPlayers.remove(id)?.release()
         backendSpeechFile(id).delete()
         if (backendScoRequests.remove(id) && backendScoRequests.isEmpty()) {
