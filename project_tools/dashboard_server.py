@@ -116,7 +116,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             size = 0
-        if not 0 < size <= 8192:
+        limit = 256_000 if self.path.endswith('/transcript') else 8192
+        if not 0 < size <= limit:
             self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
             return
         request = Request(

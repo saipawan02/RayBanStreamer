@@ -1,6 +1,9 @@
 package com.glassesstream
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
@@ -26,7 +29,11 @@ import com.glassesstream.util.SystemClocks
 import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.Stream
 import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.removeCamera
 import com.meta.wearable.dat.camera.types.*
+import com.meta.wearable.dat.camera.photo.types.PhotoQuality
+import com.meta.wearable.dat.camera.photo.types.PhotoResolution
+import com.meta.wearable.dat.camera.photo.types.PhotoState
 import com.meta.wearable.dat.camera.types.AudioCodec
 import com.meta.wearable.dat.camera.types.AudioSampleRate
 import com.meta.wearable.dat.core.Wearables
@@ -47,6 +54,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,6 +85,57 @@ class CameraManager(
     private var session: DeviceSession? = null
     private var camera: Camera? = null
     private var stream: Stream? = null
+    private val wakePhotoLock = Mutex()
+
+    suspend fun captureWakePhoto(): ByteArray? = wakePhotoLock.withLock {
+        val currentSession = session ?: return@withLock null
+        val bitmap = if (stream != null && isCameraStreaming) {
+            val result = withTimeoutOrNull(8_000) { stream?.capturePhoto() }
+            when (val data = result?.getOrNull()) {
+                is PhotoData.Bitmap -> data.bitmap
+                is PhotoData.HEIC -> {
+                    val bytes = ByteArray(data.data.remaining())
+                    data.data.duplicate().get(bytes)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }
+                else -> null
+            }
+        } else {
+            val added = currentSession.addCamera(StreamConfiguration(
+                videoQuality = VideoQuality.MEDIUM, frameRate = 24, compressVideo = true
+            )).getOrNull() ?: return@withLock null
+            try {
+                val photo = added.photo
+                val capture = withTimeoutOrNull(12_000) {
+                    photo.state.first { it == PhotoState.STARTED }
+                    coroutineScope {
+                        val incoming = async(start = CoroutineStart.UNDISPATCHED) {
+                            photo.photoStream.first()
+                        }
+                        photo.capturePhoto(PhotoResolution.MEDIUM, PhotoQuality.HIGH)
+                        incoming.await()
+                    }
+                }
+                capture?.imageData?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            } finally {
+                added.stop()
+                currentSession.removeCamera()
+            }
+        } ?: return@withLock null
+        val longest = maxOf(bitmap.width, bitmap.height)
+        val scaled = if (longest > 640) Bitmap.createScaledBitmap(
+            bitmap, bitmap.width * 640 / longest, bitmap.height * 640 / longest, true
+        ) else bitmap
+        ByteArrayOutputStream().use { output ->
+            var quality = 65
+            do {
+                output.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, output)
+                quality -= 10
+            } while (output.size() > 130_000 && quality >= 25)
+            output.toByteArray().takeIf { it.size <= 180_000 }
+        }
+    }
     private var motion: Motion? = null
 
     // Pipelines and uplinks
@@ -267,7 +329,11 @@ class CameraManager(
     }
 
     fun startCameraVoiceStream() {
-        if (stream != null || startStreamingJob?.isActive == true) return
+        if (stream != null) {
+            setVideoUploadEnabled(true)
+            return
+        }
+        if (startStreamingJob?.isActive == true) return
         val keepVoice = voiceOnly
         if (keepVoice) stopStreaming()
         if (session?.state?.value != DeviceSessionState.STARTED) {
@@ -301,6 +367,11 @@ class CameraManager(
 
     fun stopCameraStream(): Boolean {
         if (stream == null && !voiceCamera) return false
+        if (stream != null && !uploadVideo) return false
+        if (stream != null) {
+            setVideoUploadEnabled(false)
+            return true
+        }
         val keepVoice = voiceCamera && uploadAudio
         stopStreaming()
         if (keepVoice) startVoiceStream()
@@ -657,6 +728,15 @@ class CameraManager(
                 startCameraStream()
             }
         }
+    }
+
+    fun startListeningPreview() {
+        if (stream != null || startStreamingJob?.isActive == true) return
+        uploadVideo = false
+        uploadAudio = false
+        uploadImu = false
+        voiceCamera = false
+        startStreaming()
     }
 
     /**

@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.SurfaceTexture
+import android.graphics.Bitmap
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -19,6 +21,8 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.widget.*
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -40,12 +44,16 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -67,6 +75,23 @@ class MainActivity : AppCompatActivity() {
     private var transcriptMode = true
     private var sdkInitialized = false
     private var listenRequested = false
+    private var wakePhotoJob: Deferred<ByteArray?>? = null
+    private lateinit var wakePreview: TextureView
+    private var wakePreviewSurface: Surface? = null
+
+    private suspend fun captureWakeFrame(): ByteArray? {
+        if (::wakePreview.isInitialized && wakePreview.isAvailable &&
+            cameraManager.isCameraStreaming) {
+            val bitmap = wakePreview.bitmap
+            if (bitmap != null) {
+                return ByteArrayOutputStream().use { output ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
+                    output.toByteArray().takeIf { it.size <= 180_000 }
+                }
+            }
+        }
+        return cameraManager.captureWakePhoto()
+    }
     private var feedbackSpeech: TextToSpeech? = null
     private var feedbackSpeechReady = false
     private val backendPlayers = mutableMapOf<String, MediaPlayer>()
@@ -284,7 +309,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 VoiceCommand.START_AUDIO -> {
-                    transcriptUplink.enabled = false
                     cameraManager.startVoiceStream()
                     "Start voice stream heard. Checking glasses and backend."
                 }
@@ -318,21 +342,35 @@ class MainActivity : AppCompatActivity() {
                 if (transcript.isNotBlank()) {
                     android.util.Log.i("GlassesTranscript", "source=dat final=$isFinal text=$transcript")
                     transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
-                    if (isFinal && !localStreamCommand(commandClassifier.classify(transcript)) &&
-                        !cameraManager.isVoiceUploading) {
+                    val activated = com.glassesstream.uplink.TranscriptGate.activatedText(transcript)
+                    if (!isFinal && activated != null && wakePhotoJob == null) {
+                        wakePhotoJob = lifecycleScope.async { captureWakeFrame() }
+                    }
+                    if (isFinal && activated != null &&
+                        !localStreamCommand(commandClassifier.classify(transcript))) {
+                        val pendingPhoto = wakePhotoJob
+                        wakePhotoJob = null
                         lifecycleScope.launch {
-                            transcriptUplink.send(settingsManager.settingsFlow.first().serverHost, transcript)
+                            val photoJob = pendingPhoto ?: lifecycleScope.async {
+                                captureWakeFrame()
+                            }
+                            val frame = withTimeoutOrNull(4_000) { photoJob.await() }
+                            if (!photoJob.isCompleted) photoJob.cancel()
+                            Log.i("WakePhoto", "Wake frame bytes=${frame?.size ?: 0}")
+                            transcriptUplink.send(
+                                settingsManager.settingsFlow.first().serverHost, transcript, frame
+                            )
                         }
+                    } else if (isFinal) {
+                        wakePhotoJob?.cancel()
+                        wakePhotoJob = null
                     }
                 }
             },
             onCommand = { if (localStreamCommand(it)) handleVoiceCommand(it) },
+            onSessionReady = { cameraManager.startListeningPreview() },
         )
-        lifecycleScope.launch {
-            cameraManager.isStreaming.collect {
-                transcriptUplink.enabled = !cameraManager.isVoiceUploading
-            }
-        }
+        transcriptUplink.enabled = true
         cameraManager.onVoiceCommand = handleVoiceCommand
         cameraManager.onStreamingTranscription = { transcript, isFinal ->
             if (transcript.isNotBlank()) {
@@ -361,6 +399,10 @@ class MainActivity : AppCompatActivity() {
                     if (permission.getOrNull() == PermissionStatus.Granted ||
                         requestWearablesPermission(Permission.MICROPHONE) == PermissionStatus.Granted
                     ) {
+                        val cameraPermission = Wearables.checkPermissionStatus(Permission.CAMERA)
+                        if (cameraPermission.getOrNull() != PermissionStatus.Granted) {
+                            requestWearablesPermission(Permission.CAMERA)
+                        }
                         transcriptionText.text = "Waiting for speech..."
                         requestListening()
                     } else {
@@ -377,6 +419,24 @@ class MainActivity : AppCompatActivity() {
         voiceControls.addView(transcriptionText)
         voiceControls.addView(commandFeedback)
         voiceControls.addView(voiceStreamStatus)
+        wakePreview = TextureView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dpToPx(240), dpToPx(426))
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                    wakePreviewSurface = Surface(texture)
+                    cameraManager.setSurface(wakePreviewSurface)
+                }
+                override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+                override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                    cameraManager.setSurface(null)
+                    wakePreviewSurface?.release()
+                    wakePreviewSurface = null
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+            }
+        }
+        voiceControls.addView(wakePreview)
         voiceControls.addView(TextView(this).apply { text = "Agent response audio" })
         val speechOutputGroup = RadioGroup(this).apply {
             orientation = RadioGroup.VERTICAL

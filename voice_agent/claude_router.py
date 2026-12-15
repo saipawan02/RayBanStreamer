@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 
 from agent import (GeminiError, GeminiRouter, TransientGeminiError,
                    previous_turn_steps, visual_skill)
-from prompt import SYSTEM_PROMPT, skill_catalog
+from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
 
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 
@@ -44,7 +44,8 @@ class ClaudeRouter(GeminiRouter):
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
         if visual and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
-                          "description": "Answer an identification question about one clearly visible registered device.",
+                          "description": "Identify one clearly visible registered robot in the current glasses frame. "
+                                         "For an unnamed robot request, call this before any robot tool.",
                           "parameters": {"type": "object", "properties": {
                               "target": {"type": "string", "enum": visual},
                               "answer": {"type": "string"}}, "required": ["target", "answer"]}})
@@ -55,7 +56,10 @@ class ClaudeRouter(GeminiRouter):
         streams = ", ".join(resource["name"] for skill in skills
                             for resource in getattr(skill, "stream_resources", ())
                             if resource.get("name"))
-        prompt = (f"{SYSTEM_PROMPT}\n\nActive visual device: {connected or 'none'}.\n"
+        prompt = (f"{SYSTEM_PROMPT}\n\nConnected visual device: {connected or 'none'} "
+                  "(connection state is not target selection).\n"
+                  f"Robots named in this request: {', '.join(named_visual_targets(command, skills)) or 'none'}. "
+                  "Use a named robot's tools for its robot requests.\n"
                   f"Most recent camera viewpoint: {recent_view or 'none'}. "
                   "This identifies the source of the previous view, not a current image.\n"
                   f"Glasses camera available: {glasses_available}.\n"

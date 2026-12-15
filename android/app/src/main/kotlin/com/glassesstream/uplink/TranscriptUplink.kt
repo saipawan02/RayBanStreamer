@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import android.util.Base64
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -20,7 +21,7 @@ class TranscriptUplink(
     private val onStatus: (String) -> Unit,
     private val onDelivered: () -> Unit = {},
 ) {
-    private data class Pending(val host: String, val text: String, val id: String,
+    private data class Pending(val host: String, val text: String, val jpeg: ByteArray?, val id: String,
                                val generation: Int, val capturedAt: Long)
     private val clocks = SystemClocks()
     private var generation = 0
@@ -43,7 +44,9 @@ class TranscriptUplink(
                 val delivered = withContext(Dispatchers.IO) {
                     try {
                         val scheme = if (item.host.contains(".trycloudflare.com")) "https" else "http"
-                        val body = JSONObject().put("text", item.text).put("id", item.id).toString()
+                        val body = JSONObject().put("text", item.text).put("id", item.id).apply {
+                            item.jpeg?.let { put("image_jpeg", Base64.encodeToString(it, Base64.NO_WRAP)) }
+                        }.toString()
                         val request = Request.Builder()
                             .url("$scheme://${item.host}:8090/api/agent/transcript")
                             .post(body.toRequestBody("application/json".toMediaType())).build()
@@ -66,7 +69,7 @@ class TranscriptUplink(
         }
     }
 
-    fun send(host: String, text: String) {
+    fun send(host: String, text: String, jpeg: ByteArray? = null) {
         if (!enabled || text.isBlank()) return
         val activated = TranscriptGate.activatedText(text)
         if (activated == null) {
@@ -75,7 +78,7 @@ class TranscriptUplink(
         }
         if (host.isBlank()) {
             onStatus("Configure the server host before uploading transcripts")
-        } else if (pending.trySend(Pending(host, activated, UUID.randomUUID().toString(),
+        } else if (pending.trySend(Pending(host, activated, jpeg, UUID.randomUUID().toString(),
                        generation, clocks.elapsedRealtimeNanos())).isFailure) {
             onStatus("Transcript upload queue full")
         }

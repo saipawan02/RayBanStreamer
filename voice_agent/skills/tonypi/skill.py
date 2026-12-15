@@ -101,6 +101,7 @@ TOOLS.append({
 
 class TonyPiSkill:
     identifier = "tonypi"
+    target_aliases = ("tonypi", "tony pi", "tony pie")
     vision_tools = frozenset({"robot_action"})
     vision_phrases = frozenset({
         "wave", "move forward", "go forward", "move backward", "go backward",

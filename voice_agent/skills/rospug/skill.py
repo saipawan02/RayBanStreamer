@@ -47,6 +47,7 @@ TOOL_SCHEMAS = [
 
 class RoSPugSkill:
     identifier = "rospug"
+    target_aliases = ("rospug", "ros pug")
     visual_description = "RoSPug is a small four-legged robot dog, unlike the upright humanoid TonyPi."
     visually_identifiable = True
     phrases = ("rospug", "ros pug", "rospug status", "is rospug connected",

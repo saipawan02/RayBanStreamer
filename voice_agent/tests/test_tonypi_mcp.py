@@ -244,7 +244,8 @@ class TonyPiMCPTests(unittest.TestCase):
             open_url.return_value.__enter__.side_effect = [
                 io.BytesIO(json.dumps({"steps": steps}).encode()) for steps in (calls, [summary])
             ]
-            reply = voice.handle_transcript("Hey Glasses, raise both hands and turn your head left")
+            reply = voice.handle_transcript(
+                "Hey Glasses, TonyPi, raise both hands and turn your head left")
             self.assertEqual(open_url.call_count, 2)
             prompt = json.loads(open_url.call_args_list[0].args[0].data)["system_instruction"]
             history = json.loads(open_url.call_args.args[0].data)["input"]

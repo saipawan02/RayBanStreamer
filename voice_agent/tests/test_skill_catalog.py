@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from urllib.request import urlopen
 
-from prompt import SYSTEM_PROMPT, skill_catalog
+from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
 from text_input import serve_text_commands
 
 
@@ -20,6 +20,16 @@ class SkillCatalogTests(unittest.TestCase):
             self.assertIn(value, catalog)
         self.assertNotIn("tonypi", SYSTEM_PROMPT.lower())
         self.assertNotIn("rospug", SYSTEM_PROMPT.lower())
+
+    def test_named_robot_target_is_found_without_selecting_a_tool(self):
+        robots = [
+            SimpleNamespace(identifier="tonypi", vision_tools={"robot_action"},
+                            target_aliases=("tonypi", "tony pie")),
+            SimpleNamespace(identifier="rospug", visually_identifiable=True),
+        ]
+        self.assertEqual(named_visual_targets("What can TonyPi do?", robots), ("tonypi",))
+        self.assertEqual(named_visual_targets("Ask Tony Pie to wave", robots), ("tonypi",))
+        self.assertEqual(named_visual_targets("Look at this robot", robots), ())
 
     def test_service_inventory_and_duplicate_bind(self):
         agent = SimpleNamespace(skills=[SimpleNamespace(

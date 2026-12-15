@@ -23,6 +23,7 @@ class SpeechManager(
     private val scope: CoroutineScope,
     private val onStatus: (String) -> Unit,
     private val onTranscription: (String, Boolean) -> Unit,
+    private val onSessionReady: () -> Unit = {},
     private val clocks: Clocks = SystemClocks(),
     private val onCommand: (VoiceCommand) -> Unit,
 ) {
@@ -45,7 +46,10 @@ class SpeechManager(
             }
             session.state.collectLatest { state ->
                 when (state) {
-                    DeviceSessionState.STARTED -> listen(session)
+                    DeviceSessionState.STARTED -> {
+                        onSessionReady()
+                        listen(session)
+                    }
                     DeviceSessionState.PAUSED -> onStatus("Glasses session paused. Listening will resume when ready.")
                     DeviceSessionState.STOPPING -> onStatus("Glasses session stopping")
                     DeviceSessionState.STOPPED -> {

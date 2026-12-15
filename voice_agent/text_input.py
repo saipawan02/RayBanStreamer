@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import base64
 import os
 import socket
 import queue
@@ -42,12 +43,15 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
             item = transcripts.get()
             if item is None:
                 return
-            command, epoch, received_at = item
+            command, epoch, received_at, frame = item
             try:
                 if time.monotonic() - received_at > 8:
                     record_event("agent_error", {"stage": "phone_transcript", "message": "Expired queued utterance."})
                     continue
-                agent.handle_command(command, epoch=epoch)
+                if frame is None:
+                    agent.handle_command(command, epoch=epoch)
+                else:
+                    agent.handle_command(command, epoch=epoch, frame=frame)
             except Exception as error:
                 record_event("agent_error", {"stage": "phone_transcript", "error": type(error).__name__})
             finally:
@@ -90,7 +94,8 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 8192:
+                limit = 256_000 if self.path == "/transcript" else 8192
+                if not 0 < length <= limit:
                     raise ValueError
                 body = json.loads(self.rfile.read(length))
             except (OSError, ValueError):
@@ -115,8 +120,20 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                     seen.append(identifier)
                     record_event("transcript", {"text": text, "final": True, "source": "meta_dat"})
                     wake = PHONE_WAKE.search(text)
+                    frame = None
                     if wake:
                         record_event("wake_detected", {"phrase": "hey glasses", "source": "meta_dat"})
+                        encoded = body.get("image_jpeg")
+                        if isinstance(encoded, str):
+                            try:
+                                frame = base64.b64decode(encoded, validate=True)
+                                if len(frame) > 180_000 or not frame.startswith(b"\xff\xd8"):
+                                    raise ValueError("Invalid JPEG")
+                            except (ValueError, base64.binascii.Error):
+                                self.send_json({"error": "Invalid wake photo."}, 400)
+                                return
+                        record_event("wake_frame", {"transcript_id": identifier,
+                                                    "image_bytes": len(frame) if frame else 0})
                     activated_text = text[wake.start():] if wake else text
                     # Match the acoustic path's explicit emergency phrases without a wake.
                     emergency = normalize(text) in {"stop robot", "cancel workflow"}
@@ -128,7 +145,7 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                         agent.request_stop(background=True)
                     else:
                         try:
-                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic()))
+                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic(), frame))
                         except queue.Full:
                             record_event("agent_error", {"stage": "phone_transcript", "message": "Command queue full."})
                             self.send_json({"error": "Command queue full."}, 429)

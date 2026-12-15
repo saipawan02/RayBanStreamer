@@ -1,5 +1,6 @@
 """Phone speech must retain the voice wake gate and priority stop behavior."""
 import json
+import base64
 import time
 import unittest
 from types import SimpleNamespace
@@ -18,9 +19,12 @@ class PhoneTranscriptTests(unittest.TestCase):
         agent.command_from_transcript = lambda text: VoiceAgent.command_from_transcript(agent, text)
         return agent
 
-    def post(self, port, text, identifier):
+    def post(self, port, text, identifier, image=None):
+        payload = {"text": text, "id": identifier}
+        if image is not None:
+            payload["image_jpeg"] = base64.b64encode(image).decode()
         request = Request(f"http://127.0.0.1:{port}/transcript",
-                          data=json.dumps({"text": text, "id": identifier}).encode(),
+                          data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"})
         with urlopen(request) as response:
             return json.load(response)
@@ -32,6 +36,18 @@ class PhoneTranscriptTests(unittest.TestCase):
             self.assertEqual(self.post(port, "move forward", "one")["status"], "waiting_for_wake")
         agent.handle_command.assert_not_called()
         self.assertEqual(event.call_args.args[0], "transcript")
+
+    @patch("text_input.record_event")
+    def test_wake_photo_reaches_command(self, event):
+        agent = self.make_agent()
+        image = b"\xff\xd8photo\xff\xd9"
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "Hey glasses, hi", "photo", image)["status"],
+                             "accepted")
+            deadline = time.monotonic() + 1
+            while not agent.handle_command.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        agent.handle_command.assert_called_once_with("hi", epoch=0, frame=image)
 
     @patch("text_input.record_event")
     def test_wake_command_runs_once_when_delivery_is_duplicated(self, event):

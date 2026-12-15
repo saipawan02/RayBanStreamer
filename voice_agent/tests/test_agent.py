@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 import agent as module
 from skills.registry import load_skills
+from skills.rospug.skill import RoSPugSkill
 from skills.tonypi.skill import TonyPiSkill
 from skills.tonypi.target_approach import ObservationError
 from skills.tonypi.upper_body import TonyPiUpperBody
@@ -30,19 +31,30 @@ class FakeRouter:
     ):
         self.calls.append((command, connected, frame))
         if history:
+            if command == "wave" and history[-1].get("name") == "identify_device":
+                return {"name": "robot_action", "arguments": {"action": "wave"},
+                        "id": "wave-1", "history": history}
             return None
         tools = {
             "connect TonyPi": ("connect_tonypi", {}),
             "disconnect TonyPi": ("disconnect_tonypi", {}),
             "robot status": ("tonypi_status", {}),
+            "TonyPi status": ("tonypi_status", {}),
             "stand": ("robot_action", {"action": "stand"}),
+            "TonyPi stand": ("robot_action", {"action": "stand"}),
         }
         if command in tools:
             name, arguments = tools[command]
             return {"name": name, "arguments": arguments, "id": name, "history": []}
+        if frame is None and "tonypi" not in command.lower():
+            return {"answer": "Which robot do you mean? Say its name or look at it while speaking."}
         if "wave" in command:
             if self.target == "none":
                 return {"answer": "I'm not sure which robot you mean."}
+            if "tonypi" not in command.lower():
+                return {"name": "identify_device",
+                        "arguments": {"target": self.target, "answer": "That is TonyPi."},
+                        "id": "identify-1", "history": []}
             return {"name": "robot_action", "arguments": {"action": "wave"},
                     "id": "wave-1", "history": []}
         return {
@@ -70,20 +82,27 @@ class AgentTests(unittest.TestCase):
 
     def test_question_identifies_connects_and_retains_connection(self):
         self.assertIsNone(self.agent.handle_transcript("what is this"))
-        self.assertIn("Connected to TonyPi", self.agent.handle_transcript("Hey Glasses, what is this"))
+        self.assertIn("Connected to TonyPi", self.agent.handle_command(
+            "what is this", epoch=self.agent.command_epoch, frame=b"jpeg frame"))
         self.assertTrue(self.skill.connected)
-        self.assertEqual(self.captures, ["session-one"])
+        self.assertEqual(self.captures, [])
         with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
-            self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
+            self.assertEqual(self.agent.handle_command(
+                "wave", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
+                "TonyPi is waving.")
         self.assertTrue(self.skill.connected)
-        self.assertEqual(self.captures, ["session-one"])
-        self.assertEqual(self.router.calls[-1], ("wave", "tonypi", None))
+        self.assertEqual(self.captures, [])
+        self.assertEqual(self.router.calls[-1], ("wave", "tonypi", b"jpeg frame"))
 
     def test_wave_connects_when_no_robot_is_connected(self):
         with patch.object(self.skill.tools, "connect_tonypi", wraps=self.skill.tools.connect_tonypi) as connect, \
              patch.object(self.skill.tools, "_send_action") as send:
-            self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
-            self.assertEqual(self.agent.handle_transcript("Hey Glasses, stand"), "TonyPi is standing still.")
+            self.assertEqual(self.agent.handle_command(
+                "wave", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
+                "TonyPi is waving.")
+            self.assertEqual(self.agent.handle_command(
+                "TonyPi stand", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
+                "TonyPi is standing still.")
         connect.assert_called_once_with()
         self.assertEqual([call.args[0] for call in send.call_args_list], ["wave", "stand"])
         self.assertEqual(self.router.calls[0], ("wave", None, b"jpeg frame"))
@@ -92,16 +111,17 @@ class AgentTests(unittest.TestCase):
         self.router.target = "none"
         with patch.object(self.skill.tools, "connect_tonypi") as connect, \
              patch.object(self.skill.tools, "_send_action") as send:
-            self.assertIn("not sure which robot", self.agent.handle_transcript("Hey Glasses, wave"))
+            self.assertIn("not sure which robot", self.agent.handle_command(
+                "wave", epoch=self.agent.command_epoch, frame=b"unclear frame"))
             connect.assert_not_called()
             send.assert_not_called()
 
-    def test_camera_required_only_until_connected(self):
+    def test_unnamed_robot_requires_frame_even_when_connected(self):
         self.agent.frame_capture = lambda session: (_ for _ in ()).throw(RuntimeError("no frame"))
-        self.assertIn("live camera", self.agent.handle_transcript("Hey Glasses, wave"))
+        self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
         self.assertFalse(self.skill.connected)
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
-        self.assertEqual(self.agent.handle_transcript("Hey Glasses, wave"), "TonyPi is waving.")
+        self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
 
     def test_disconnect_forgets_robot_and_next_action_needs_camera(self):
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
@@ -110,15 +130,40 @@ class AgentTests(unittest.TestCase):
             "Disconnected from TonyPi.",
         )
         self.agent.frame_capture = lambda session: (_ for _ in ()).throw(RuntimeError("no frame"))
-        self.assertIn("live camera", self.agent.handle_transcript("Hey Glasses, wave"))
+        self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
 
     def test_invalid_action_is_rejected_before_connection(self):
         self.router.route = lambda *args, **kwargs: {
             "name": "robot_action", "arguments": {"action": "fly"}, "id": "bad-1",
         }
         with patch.object(self.skill.tools, "connect_tonypi") as connect:
-            self.assertIn("action is unavailable", self.agent.handle_transcript("Hey Glasses, fly"))
+            self.assertIn("action is unavailable", self.agent.handle_transcript(
+                "Hey Glasses, TonyPi fly"))
             connect.assert_not_called()
+
+    def test_named_robot_cannot_call_another_robots_tool(self):
+        rospug = RoSPugSkill("http://192.0.2.10:8765", dry_run=True)
+        agent = module.VoiceAgent(self.router, [self.skill, rospug], feedback=False)
+        decision = {"name": "rospug_capabilities", "arguments": {}}
+        with patch.object(rospug.tools, "read_skill", side_effect=AssertionError("Wrong robot")):
+            result, frame = agent._apply_decision(
+                decision, None, "What can TonyPi do?", threading.Event(),
+                from_glasses=False,
+            )
+        self.assertIn("tonypi", result)
+        self.assertIn("rospug", result)
+        self.assertIsNone(frame)
+
+    def test_unnamed_robot_action_requires_identification_from_this_frame(self):
+        decision = {"name": "robot_action", "arguments": {"action": "wave"}}
+        with patch.object(self.skill.tools, "_send_action") as send:
+            result, frame = self.agent._apply_decision(
+                decision, b"current frame", "wave", threading.Event(),
+                from_glasses=False, identified_target={"name": None},
+            )
+        self.assertIn("identify", result.lower())
+        self.assertIsNone(frame)
+        send.assert_not_called()
 
     def test_feedback_does_not_block_next_command(self):
         live_agent = module.VoiceAgent(self.router, self.skill, feedback=True)
@@ -126,7 +171,8 @@ class AgentTests(unittest.TestCase):
         with patch.object(live_agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
             start = time.monotonic()
             self.assertEqual(live_agent.handle_transcript("Hey Glasses, connect TonyPi"), "Connected to TonyPi.")
-            self.assertEqual(live_agent.handle_transcript("Hey Glasses, robot status"), "TonyPi is connected.")
+            self.assertEqual(live_agent.handle_transcript("Hey Glasses, TonyPi status"),
+                             "TonyPi is connected.")
             self.assertLess(time.monotonic() - start, 0.5)
             release.set()
             live_agent.feedback_queue.join()
@@ -144,6 +190,15 @@ class AgentTests(unittest.TestCase):
                   "Equipment was active.")
         self.assertEqual(module.spoken_reply(report),
                          "The lab was busy, with five people near the dock.")
+
+    def test_all_final_replies_stay_below_fifty_words(self):
+        long_reply = " ".join(f"word{index}" for index in range(80))
+        router = Mock()
+        router.route.return_value = {"answer": long_reply}
+        agent = module.VoiceAgent(router, self.skill, feedback=False)
+        result = agent.handle_text("Give me a detailed report")
+        self.assertEqual(len(result.split()), 49)
+        self.assertEqual(agent.recent_turns[-1][1], result)
 
     def test_report_reply_removes_markdown_before_display_and_speech(self):
         report = ("**Run report:**\n- **Dock Front** — 4 people.\n"
@@ -229,7 +284,8 @@ class AgentTests(unittest.TestCase):
 
         with patch.object(self.skill.tools, "_send_action", side_effect=send) as sent:
             worker = threading.Thread(
-                target=lambda: responses.append(self.agent.handle_transcript("Hey Glasses, move forward")),
+                target=lambda: responses.append(self.agent.handle_transcript(
+                    "Hey Glasses, move TonyPi forward")),
                 daemon=True,
             )
             worker.start()
@@ -251,7 +307,8 @@ class AgentTests(unittest.TestCase):
             "id": "move-1", "history": [],
         })
         with patch.object(self.skill.tools, "_send_action", side_effect=[TimeoutError(), None]) as send:
-            self.assertIn("did not confirm", self.agent.handle_transcript("Hey Glasses, move forward"))
+            self.assertIn("did not confirm", self.agent.handle_transcript(
+                "Hey Glasses, move TonyPi forward"))
         self.assertEqual([call.args[0] for call in send.call_args_list], ["forward", "stand"])
         self.router.route.assert_called_once()
 
