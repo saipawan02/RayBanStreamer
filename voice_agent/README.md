@@ -29,7 +29,7 @@ python3 -m venv voice_agent/.venv
 voice_agent/.venv/bin/pip install -r voice_agent/requirements.txt
 ```
 
-Set `LLM_PROVIDER=gemini` or `LLM_PROVIDER=qwen` in the ignored `voice_agent/.env` file (or shell). Gemini is the default and requires `GEMINI_API_KEY`; `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `GEMINI_THINKING_LEVEL` to `high`. Qwen uses `QWEN_URL` (default `http://192.168.1.2:8080/v1/chat/completions`), `QWEN_MODEL` (default `qwen`), and optional `QWEN_API_KEY`. Set the model ID required by your Qwen server. Shell variables override the file; `--llm-provider` overrides the provider. Set `TONYPI_HOST` and `CAST_SINK_NAME` in the same file. Restart the voice agent after changing provider settings.
+Set `LLM_PROVIDER=gemini`, `LLM_PROVIDER=qwen`, or `LLM_PROVIDER=claude` in the ignored `voice_agent/.env` file (or shell). `model_loader.py` selects the provider and its model from these settings. Gemini is the default and requires `GEMINI_API_KEY`; `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `GEMINI_THINKING_LEVEL` to `high`. Qwen uses `QWEN_URL` (default `http://192.168.1.2:8080/v1/chat/completions`), `QWEN_MODEL` (default `qwen`), and optional `QWEN_API_KEY`. Claude uses `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`), `CLAUDE_MODEL` (default `claude-sonnet-4-6`), and `CLAUDE_EFFORT` (default `low`). Set the model ID available to your account. Shell variables override the file; `--llm-provider` and `--model` override the selected provider and model. Set `TONYPI_HOST` and `CAST_SINK_NAME` in the same file. Restart the voice agent after changing provider settings.
 
 For TonyPi SSH, use an authorized key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. The robot's host key must already be in this laptop's `~/.ssh/known_hosts`; see `skills/tonypi/setup.md`. On **connect TonyPi**, the tool opens SSH, runs `cd ~/wtlite && ./strt.sh` if port 8082 is down, and checks the control service before reporting success. On **disconnect TonyPi**, it sends `stand` and closes its SSH connection. The service started by `strt.sh` may remain running after SSH closes.
 
@@ -225,7 +225,7 @@ the same utterance. Keep the full agent and Control Room running in either mode.
 
 ## RoSPug configuration
 
-The `rospug` skill uses `ROSPUG_URL` (default `http://192.168.1.5:8765`).
+The `rospug` skill uses `ROSPUG_URL` (default `http://192.168.1.5:8765`). If the robot requires bearer authentication, set `ROSPUG_TOKEN` in the ignored `.env` file.
 Its `rospug_health` tool checks `/health`, `rospug_read_skill` reads `/skill.md`,
 and `rospug_list_tools` discovers the robot's tools from the streamable HTTP
 MCP endpoint at `/mcp`. The agent reads the robot's live `/skill.md` for its prompt;

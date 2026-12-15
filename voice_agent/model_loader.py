@@ -1,0 +1,22 @@
+"""Choose the voice agent's model provider from environment settings."""
+
+from agent import GeminiRouter, QwenRouter
+from claude_router import ClaudeRouter
+
+
+def load_model(settings: dict[str, str], *, provider: str | None = None,
+               model: str | None = None, thinking_level: str | None = None):
+    selected = (provider or settings.get("LLM_PROVIDER", "gemini")).strip().lower()
+    if selected == "gemini":
+        return GeminiRouter(settings.get("GEMINI_API_KEY", ""),
+                            model or settings.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                            thinking_level or settings.get("GEMINI_THINKING_LEVEL", "high"))
+    if selected == "qwen":
+        return QwenRouter(settings.get("QWEN_URL", "http://192.168.1.2:8080/v1/chat/completions"),
+                          model or settings.get("QWEN_MODEL", "qwen"),
+                          settings.get("QWEN_API_KEY", ""))
+    if selected == "claude":
+        return ClaudeRouter(settings.get("ANTHROPIC_API_KEY") or settings.get("CLAUDE_API_KEY", ""),
+                            model or settings.get("CLAUDE_MODEL", "claude-sonnet-4-6"),
+                            settings.get("CLAUDE_EFFORT", "low"))
+    raise ValueError(f"Unsupported LLM_PROVIDER: {selected}. Use gemini, qwen, or claude.")

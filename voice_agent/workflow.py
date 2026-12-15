@@ -158,7 +158,7 @@ class ExecutionFlow:
                 }
             answer = decision.get("answer", "")
             reply = answer or state["last_result"] or "I did not understand that command."
-            return {"reply": reply[:320], "outcome": "completed"}
+            return {"reply": reply[:2000], "outcome": "completed"}
         ids = [call["id"] for call in calls]
         completed = {step.get("call_id") for step in state["history"]}
         if len(set(ids)) != len(ids) or completed.intersection(ids):

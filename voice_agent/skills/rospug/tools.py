@@ -6,7 +6,7 @@ import asyncio
 import json
 from threading import Event
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from jsonschema import Draft202012Validator, SchemaError
 from mcp import ClientSession
@@ -16,17 +16,24 @@ from workflow import ToolFailure
 
 
 class RoSPugTools:
-    READ_ONLY_TOOLS = frozenset({"robot_status", "list_places", "mission_status", "dock_status"})
+    READ_ONLY_TOOLS = frozenset({"robot_status", "posture", "list_places", "mission_status", "dock_status"})
 
-    def __init__(self, base_url: str, *, dry_run: bool = False, timeout: float = 12):
+    def __init__(self, base_url: str, *, token: str = "", dry_run: bool = False,
+                 timeout: float = 12):
         self.base_url = base_url.rstrip("/")
+        self.token = token
         self.dry_run = dry_run
         self.timeout = timeout
         self._schemas: dict[str, dict] = {}
 
     def _read(self, path: str) -> str:
-        with urlopen(f"{self.base_url}{path}", timeout=min(self.timeout, 5)) as response:
+        url = f"{self.base_url}{path}"
+        request = Request(url, headers=self._headers()) if self.token else url
+        with urlopen(request, timeout=min(self.timeout, 5)) as response:
             return response.read(32769).decode("utf-8")[:32768]
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}"} if self.token else {}
 
     def health(self) -> str:
         try:
@@ -55,7 +62,8 @@ class RoSPugTools:
 
     async def _list_tools(self) -> list[dict]:
         async with asyncio.timeout(self.timeout):
-            async with streamablehttp_client(f"{self.base_url}/mcp") as streams:
+            async with streamablehttp_client(f"{self.base_url}/mcp",
+                                             headers=self._headers()) as streams:
                 async with ClientSession(*streams[:2]) as session:
                     await session.initialize()
                     result = await session.list_tools()
@@ -86,7 +94,8 @@ class RoSPugTools:
 
     async def _call(self, name: str, arguments: dict) -> object:
         async with asyncio.timeout(self.timeout):
-            async with streamablehttp_client(f"{self.base_url}/mcp") as streams:
+            async with streamablehttp_client(f"{self.base_url}/mcp",
+                                             headers=self._headers()) as streams:
                 async with ClientSession(*streams[:2]) as session:
                     await session.initialize()
                     return await session.call_tool(name, arguments)
@@ -95,7 +104,11 @@ class RoSPugTools:
         if cancel.is_set():
             return ToolFailure("Workflow stopped.")
         if name not in self._schemas:
-            return ToolFailure("Discover RoSPug's MCP tools before selecting an action.")
+            discovered = self.list_tools()
+            if isinstance(discovered, ToolFailure):
+                return discovered
+        if name not in self._schemas:
+            return ToolFailure(f"RoSPug MCP does not offer {name}.")
         schema = self._schemas[name]
         try:
             if not Draft202012Validator(schema).is_valid(arguments):
@@ -131,7 +144,7 @@ class RoSPugTools:
             body = result.structuredContent
             if isinstance(body, dict) and (body.get("ok") is False or body.get("success") is False):
                 return ToolFailure(f"RoSPug rejected {name}: {json.dumps(body)[:500]}")
-            return json.dumps(body, ensure_ascii=False)[:2000]
+            return json.dumps(body, ensure_ascii=False)[:12000]
         details = " ".join(getattr(block, "text", "") for block in result.content)
         try:
             body = json.loads(details)
@@ -139,4 +152,4 @@ class RoSPugTools:
             body = None
         if isinstance(body, dict) and (body.get("ok") is False or body.get("success") is False):
             return ToolFailure(f"RoSPug rejected {name}: {details[:500]}")
-        return details[:2000] or f"RoSPug MCP tool {name} returned no text."
+        return details[:12000] or f"RoSPug MCP tool {name} returned no text."

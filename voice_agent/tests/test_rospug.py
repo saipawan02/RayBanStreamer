@@ -60,6 +60,26 @@ class RoSPugSkillTest(unittest.TestCase):
             self.assertIn("Live RoSPug instructions", self.skill.instructions)
         read.assert_called_once()
 
+    def test_token_applies_to_http_reads_and_mcp(self):
+        from skills.rospug.tools import RoSPugTools
+
+        tools = RoSPugTools("http://192.0.2.5:8765", token="test-token")
+        with patch("skills.rospug.tools.urlopen") as request:
+            request.return_value.__enter__.return_value = io.BytesIO(b"# RoSPug")
+            self.assertEqual(tools.read_skill(), "# RoSPug")
+        self.assertEqual(request.call_args.args[0].get_header("Authorization"),
+                         "Bearer test-token")
+        self.assertEqual(tools._headers()["Authorization"], "Bearer test-token")
+
+    def test_status_response_retains_posture_after_large_navigation_state(self):
+        from types import SimpleNamespace
+        from skills.rospug.tools import RoSPugTools
+
+        body = {"navigation": "x" * 2500, "posture": {"posture": "lying_down"}}
+        result = SimpleNamespace(isError=False, structuredContent=body, content=[])
+        output = RoSPugTools._result("robot_status", result)
+        self.assertEqual(json.loads(output)["posture"]["posture"], "lying_down")
+
     def test_discovers_schema_and_rejects_invalid_action_before_dispatch(self):
         discovered = [{"name": "move", "description": "Move one step", "input_schema": {
             "type": "object", "properties": {"direction": {
@@ -82,11 +102,26 @@ class RoSPugSkillTest(unittest.TestCase):
 
     def test_requires_discovery_and_honours_cancellation(self):
         command = {"tool_name": "move", "arguments": {}}
-        self.assertIsInstance(self.skill.execute("rospug_call_tool", command), ToolFailure)
+        with patch.object(self.skill.tools, "list_tools", return_value=ToolFailure("offline")) as discover:
+            self.assertEqual(self.skill.execute("rospug_call_tool", command), "offline")
+        discover.assert_called_once()
         cancelled = Event()
         cancelled.set()
         self.assertEqual(self.skill.execute_step("rospug_call_tool", command, cancelled),
                          "Workflow stopped.")
+
+    def test_call_auto_discovers_schema_before_dispatch(self):
+        self.skill.tools._schemas.clear()
+        with patch.object(self.skill.tools, "_list_tools", return_value=[{
+            "name": "list_places", "description": "List places", "input_schema": {
+                "type": "object", "properties": {},
+            },
+        }]) as discover:
+            result = self.skill.execute("rospug_call_tool", {
+                "tool_name": "list_places", "arguments": {},
+            })
+        self.assertIn("Dry run", result)
+        discover.assert_called_once()
 
     def test_live_mcp_response_must_confirm_success(self):
         from types import SimpleNamespace

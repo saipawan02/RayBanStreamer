@@ -37,7 +37,7 @@ TOOL_SCHEMAS = [
      "description": "Discover RoSPug MCP tools, descriptions and input schemas before an action.",
      "parameters": {"type": "object", "properties": {}}},
     {"type": "function", "name": "rospug_call_tool",
-     "description": "Call one previously discovered RoSPug MCP tool using its exact schema.",
+     "description": "Call one RoSPug MCP tool using its exact schema. The adapter discovers the live schema automatically if needed.",
      "parameters": {"type": "object", "properties": {
          "tool_name": {"type": "string"},
          "arguments": {"type": "object", "description": "Arguments required by the MCP tool."},
@@ -53,12 +53,12 @@ class RoSPugSkill:
                "what can rospug do")
     tool_schemas = TOOL_SCHEMAS
 
-    def __init__(self, base_url: str, *, dry_run: bool = False):
+    def __init__(self, base_url: str, *, token: str = "", dry_run: bool = False):
         parsed = urlsplit(base_url)
         if (parsed.scheme not in {"http", "https"} or not parsed.netloc
                 or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
             raise ValueError("ROSPUG_URL must be an HTTP origin such as http://192.168.1.5:8765")
-        self.tools = RoSPugTools(base_url, dry_run=dry_run)
+        self.tools = RoSPugTools(base_url, token=token, dry_run=dry_run)
         self._connected = False
         self._instructions_cache = ""
         self._instructions_checked_at = 0.0
@@ -73,7 +73,7 @@ class RoSPugSkill:
         return (
             "For RoSPug connection and status questions, use `rospug_status`. "
             "It calls RoSPug's own MCP `robot_status` tool. For RoSPug actions, "
-            "use `rospug_list_tools` and `rospug_call_tool`; never use TonyPi tools "
+            "use `rospug_call_tool` (which discovers live MCP schemas if needed); never use TonyPi tools "
             "for a RoSPug request. Read the robot's live /skill.md instructions; "
             "call robot_status before and after actions.\n\n"
             + (self._instructions_cache or
@@ -131,4 +131,5 @@ class RoSPugSkill:
 
 
 def create_skill(settings: dict[str, str], *, dry_run: bool) -> RoSPugSkill:
-    return RoSPugSkill(settings.get("ROSPUG_URL", "http://192.168.1.5:8765"), dry_run=dry_run)
+    return RoSPugSkill(settings.get("ROSPUG_URL", "http://192.168.1.5:8765"),
+                       token=settings.get("ROSPUG_TOKEN", ""), dry_run=dry_run)

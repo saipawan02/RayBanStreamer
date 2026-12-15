@@ -61,6 +61,13 @@ else
     echo -e "${RED}✗ Not running${NC}"
 fi
 
+echo -n "Control Room:            "
+if curl --fail --silent --max-time 3 http://127.0.0.1:8090/ > /dev/null; then
+    echo -e "${GREEN}Running (http://localhost:8090)${NC}"
+else
+    echo -e "${RED}Not running${NC}"
+fi
+
 echo ""
 echo "=================================================="
 echo "  Network Ports"
@@ -68,7 +75,7 @@ echo "=================================================="
 echo ""
 
 # Check ports
-for port in 8000 8001 8554 8890; do
+for port in 8000 8001 8090 8093 8554 8890; do
     echo -n "Port $port: "
     if ss -ln | grep -q ":$port "; then
         echo -e "${GREEN}✓ Listening${NC}"

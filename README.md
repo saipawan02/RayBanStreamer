@@ -34,15 +34,18 @@ Telemetry Server    Relay Service
 ### 1. Start All Services
 
 ```bash
-./start-all.sh
+./start.sh
 ```
 
 This starts:
 - MediaMTX (streaming server)
 - Telemetry receiver (IMU data)
 - Relay service (video/audio)
+- Voice agent (provider selected in `voice_agent/.env`)
+- Control Room (`http://localhost:8090`)
 
 **The script will display your local IP address** - save this for the next step!
+Run it on Linux or WSL with Docker, Python 3, FFmpeg, and curl available. Configure `voice_agent/.env` before starting.
 
 ### 2. Install Android App
 

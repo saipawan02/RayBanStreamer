@@ -5,7 +5,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from agent import GeminiRouter, QwenRouter, VoiceAgent, listen_rtsp, load_local_env, record_event
+from agent import VoiceAgent, listen_rtsp, load_local_env, record_event
+from model_loader import load_model
 from skills.registry import load_skills
 from text_input import serve_text_commands
 from vision import FrameCache
@@ -33,10 +34,8 @@ def main() -> int:
         default=settings.get("CAST_SINK_NAME", "DBOD02"),
         help="Google Cast receiver name (default: DBOD02)",
     )
-    parser.add_argument(
-        "--model", default=settings.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    )
-    parser.add_argument("--llm-provider", choices=("gemini", "qwen"),
+    parser.add_argument("--model", default=None, help="override the selected provider's model")
+    parser.add_argument("--llm-provider", choices=("gemini", "qwen", "claude"),
                         default=settings.get("LLM_PROVIDER", "gemini").lower())
     parser.add_argument(
         "--thinking-level", choices=("minimal", "low", "medium", "high"),
@@ -82,11 +81,8 @@ def main() -> int:
             finally:
                 speech.close()
             return 0
-        if args.llm_provider == "qwen":
-            router = QwenRouter(settings.get("QWEN_URL", "http://192.168.1.2:8080/v1/chat/completions"),
-                                settings.get("QWEN_MODEL", "qwen"), settings.get("QWEN_API_KEY", ""))
-        else:
-            router = GeminiRouter(settings.get("GEMINI_API_KEY", ""), args.model, args.thinking_level)
+        router = load_model(settings, provider=args.llm_provider, model=args.model,
+                            thinking_level=args.thinking_level)
         skills = load_skills(settings, dry_run=args.dry_run)
         print(f"{args.llm_provider} model={router.model} thinking={router.thinking_level}; "
               f"skills={', '.join(skill.identifier for skill in skills)}", flush=True)

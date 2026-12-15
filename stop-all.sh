@@ -57,6 +57,20 @@ else
 fi
 echo ""
 
+# Stop Control Room
+echo "Stopping Control Room..."
+if [ -f /tmp/control_room.pid ]; then
+    PID=$(cat /tmp/control_room.pid)
+    if ps -p "$PID" > /dev/null 2>&1; then
+        kill "$PID"
+        echo "Control Room stopped (PID: $PID)"
+    fi
+    rm /tmp/control_room.pid
+else
+    pkill -f "python.*project_tools/dashboard_server.py" && echo "Control Room stopped" || echo "  (not running)"
+fi
+echo ""
+
 # Stop FFplay
 echo "Stopping FFplay viewer..."
 if [ -f /tmp/ffplay.pid ]; then

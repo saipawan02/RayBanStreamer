@@ -32,9 +32,15 @@ if ! command -v python3 &> /dev/null; then
     exit 1
 fi
 
+if ! command -v curl &> /dev/null; then
+    echo -e "${RED}curl not found (needed for service readiness checks)${NC}"
+    exit 1
+fi
+
 if ! command -v ffmpeg &> /dev/null; then
-    echo -e "${YELLOW}⚠ FFmpeg not found (needed for video relay)${NC}"
+    echo -e "${RED}FFmpeg not found (needed for video relay)${NC}"
     echo "  Install: sudo apt install ffmpeg"
+    exit 1
 fi
 
 echo -e "${GREEN}✓ Prerequisites OK${NC}"
@@ -185,6 +191,13 @@ fi
 LLM_PROVIDER_VALUE="${LLM_PROVIDER:-$(sed -n 's/^LLM_PROVIDER=//p' .env 2>/dev/null | tail -n 1)}"
 if [ "${LLM_PROVIDER_VALUE,,}" = "qwen" ]; then
     VOICE_AGENT_CONFIGURED=1
+elif [ "${LLM_PROVIDER_VALUE,,}" = "claude" ]; then
+    if [ -n "${ANTHROPIC_API_KEY:-${CLAUDE_API_KEY:-}}" ] ||
+       { [ -f ".env" ] && grep -Eq '^(ANTHROPIC_API_KEY|CLAUDE_API_KEY)=.' .env; }; then
+        VOICE_AGENT_CONFIGURED=1
+    else
+        VOICE_AGENT_CONFIGURED=0
+    fi
 elif [ -f ".env" ] && grep -q '^GEMINI_API_KEY=.' .env; then
     VOICE_AGENT_CONFIGURED=1
 elif [ -n "${GEMINI_API_KEY:-}" ]; then
@@ -207,14 +220,56 @@ if [ "$VOICE_AGENT_CONFIGURED" -eq 1 ]; then
         else
             echo -e "${RED}✗ Voice Agent failed to start${NC}"
             tail -n 40 "$LOG_DIR/voice_agent.log"
+            exit 1
         fi
     fi
+    AGENT_READY=0
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if curl --fail --silent --max-time 2 http://127.0.0.1:8093/health > /dev/null; then
+            AGENT_READY=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$AGENT_READY" -ne 1 ]; then
+        echo -e "${RED}Voice Agent did not open its command endpoint on port 8093${NC}"
+        tail -n 40 "$LOG_DIR/voice_agent.log"
+        exit 1
+    fi
 else
-    echo -e "${YELLOW}⚠ Voice Agent not started: configure GEMINI_API_KEY or set LLM_PROVIDER=qwen in voice_agent/.env${NC}"
+    echo -e "${RED}Voice Agent not started: configure the selected provider in voice_agent/.env${NC}"
+    exit 1
 fi
 echo ""
 
-# 5. Start FFplay to view the stream
+# 5. Start Control Room
+echo "=================================================="
+echo "Starting Control Room (dashboard and agent commands)..."
+echo "=================================================="
+cd "$SCRIPT_DIR"
+if curl --fail --silent --max-time 3 http://127.0.0.1:8090/ > /dev/null; then
+    echo -e "${YELLOW}Control Room already running on port 8090${NC}"
+else
+    TELEMETRY_URL=http://127.0.0.1:8000 \
+    RELAY_URL=http://127.0.0.1:8001 \
+    MEDIA_API_URL=http://127.0.0.1:9997 \
+    VOICE_AGENT_URL=http://127.0.0.1:8093 \
+        nohup python3 project_tools/dashboard_server.py --host 0.0.0.0 --port 8090 \
+        > "$LOG_DIR/control_room.log" 2>&1 &
+    CONTROL_ROOM_PID=$!
+    echo "$CONTROL_ROOM_PID" > /tmp/control_room.pid
+    sleep 1
+    if ! curl --fail --silent --max-time 3 http://127.0.0.1:8090/ > /dev/null; then
+        echo -e "${RED}Control Room failed to start${NC}"
+        tail -n 40 "$LOG_DIR/control_room.log"
+        exit 1
+    fi
+    echo -e "${GREEN}Control Room started (PID: $CONTROL_ROOM_PID)${NC}"
+    echo "  Logs: $LOG_DIR/control_room.log"
+fi
+echo ""
+
+# 6. Start FFplay to view the stream
 echo "=================================================="
 echo "Starting FFplay (stream viewer)..."
 echo "=================================================="
@@ -258,6 +313,8 @@ echo "Services:"
 echo -e "  ${GREEN}✓${NC} MediaMTX       - Port 8554 (RTSP), 8890 (SRT)"
 echo -e "  ${GREEN}✓${NC} Telemetry      - Port 8000 (WebSocket)"
 echo -e "  ${GREEN}✓${NC} Relay (Fixed)  - Port 8001 (WebSocket, app_task8.py)"
+echo -e "  ${GREEN}✓${NC} Voice Agent    - Port 8093 (Control Room commands)"
+echo -e "  ${GREEN}✓${NC} Control Room   - Port 8090 (http://${LOCAL_IP}:8090)"
 echo -e "  ${GREEN}✓${NC} FFplay Viewer  - Viewing RTSP stream"
 echo ""
 echo "=================================================="
