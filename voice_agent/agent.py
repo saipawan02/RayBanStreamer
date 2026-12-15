@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
@@ -110,6 +112,30 @@ class CameraUnavailable(RuntimeError):
     """A recent frame could not be acquired for the active glasses."""
 
 
+def clean_agent_text(message: str) -> str:
+    """Remove Markdown and decorative marks from user-facing replies."""
+    plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", message)
+    plain = re.sub(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*•]\s+|\d+[.)]\s+)", "", plain)
+    plain = plain.replace("_", " ")
+    plain = re.sub(r"[*`~#|•]+", "", plain)
+    plain = re.sub(r"(?<!\w)-(?=\d)", "minus ", plain)
+    plain = re.sub(r"(?<=\d)-(?=\d)", " to ", plain)
+    plain = re.sub(r"(?<=\d)[–—−](?=\d)", " to ", plain)
+    plain = re.sub(r"[—–−-]", " ", plain)
+    plain = plain.replace("→", " to ").replace("·", " ")
+    plain = "".join(" " if unicodedata.category(char).startswith("S") else char
+                    for char in plain if char not in {"\ufe0f", "\u200d"})
+    plain = re.sub(r"[ \t]+", " ", plain)
+    plain = re.sub(r" *\n *", "\n", plain)
+    return re.sub(r"\n{3,}", "\n\n", plain).strip()
+
+
+def console_safe(message: str) -> str:
+    """Keep console logging from blocking feedback on restricted encodings."""
+    encoding = sys.stdout.encoding or "utf-8"
+    return message.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def spoken_reply(message: str, limit: int = 180) -> str:
     """Speak the task outcome, leaving detailed tool output in the activity log."""
     plain = re.sub(
@@ -117,26 +143,47 @@ def spoken_reply(message: str, limit: int = 180) -> str:
         flags=re.IGNORECASE,
     )
     plain = re.sub(r"https?://\S+|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", "", plain)
-    plain = re.sub(r"[`*_#]", "", plain)
+    plain = clean_agent_text(plain)
     plain = re.sub(r"\b[a-z]+(?:_[a-z]+)+\b", "the action", plain)
     plain = re.sub(r"\s*[-•]\s+", "; ", plain)
-    plain = " ".join(plain.split()).strip(" ,;:")
+    lines = [re.sub(r"\s+([.!?])", r"\1", " ".join(line.split()).strip(" ,;:"))
+             for line in plain.splitlines() if line.strip()]
+    plain = " ".join(lines)
     plain = re.sub(r"\s+([.!?])", r"\1", plain)
     if re.search(r"\b(?:TimeoutError|HTTP Error|Traceback|urlopen error)\b", plain):
         return "I couldn't confirm that action. Please try again."
-    first = re.split(r"(?<=[.!?])\s+", plain, maxsplit=1)[0]
+    first = ""
+    for line in lines:
+        if re.search(r"[.!?](?:\s|$)", line):
+            first = re.split(r"(?<=[.!?])\s+", line, maxsplit=1)[0]
+            break
+    if not first:
+        first = plain
     first = first.split("; ", 1)[0].strip(" ,;:")
     if not first:
         return "I couldn't confirm the result."
     if len(first) <= limit:
         return first if first[-1] in ".!?" else first + "."
-    cut = first[:limit - 1].rsplit(" ", 1)[0]
+    cut = first[:limit - 1]
+    if "," in cut[limit // 2:]:
+        cut = cut.rsplit(",", 1)[0]
+    else:
+        cut = cut.rsplit(" ", 1)[0]
     return cut.rstrip(" ,;:") + "."
 
 
 def visual_skill(skill) -> bool:
     return bool(getattr(skill, "visually_identifiable", False)
                 or getattr(skill, "vision_tools", ()))
+
+
+def previous_turn_steps(turns: tuple[tuple[str, str], ...]) -> list[dict]:
+    """Model history for completed user/agent turns, excluding all tool exchanges."""
+    steps = []
+    for command, reply in turns:
+        steps.append({"type": "user_input", "content": [{"type": "text", "text": command}]})
+        steps.append({"type": "model_output", "content": [{"type": "text", "text": reply}]})
+    return steps
 
 
 class GeminiRouter:
@@ -153,6 +200,7 @@ class GeminiRouter:
         self, command: str, skills, *, connected: str | None, frame: bytes | None,
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
+        recent_turns: tuple[tuple[str, str], ...] = (),
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
@@ -191,7 +239,8 @@ class GeminiRouter:
                 "type": "image", "data": base64.b64encode(frame).decode("ascii"),
                 "mime_type": "image/jpeg",
             })
-        steps_input = history or [{"type": "user_input", "content": inputs}]
+        steps_input = history or [*previous_turn_steps(recent_turns),
+                                  {"type": "user_input", "content": inputs}]
         payload = {
             "model": self.model, "store": False, "input": steps_input,
             "system_instruction": prompt, "tools": tools,
@@ -264,6 +313,7 @@ class QwenRouter(GeminiRouter):
         self, command: str, skills, *, connected: str | None, frame: bytes | None,
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
+        recent_turns: tuple[tuple[str, str], ...] = (),
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
@@ -291,7 +341,8 @@ class QwenRouter(GeminiRouter):
             if frame is not None:
                 content.append({"type": "image", "data": base64.b64encode(frame).decode(),
                                 "mime_type": "image/jpeg"})
-            history = [{"type": "user_input", "content": content}]
+            history = [*previous_turn_steps(recent_turns),
+                       {"type": "user_input", "content": content}]
         messages: list[dict] = [{"role": "system", "content": prompt}]
         for item in history:
             kind = item.get("type")
@@ -399,6 +450,7 @@ class VoiceAgent:
         self.wake_prefix_until = 0.0
         self.last_command = ""
         self.last_at = 0.0
+        self.recent_turns: deque[tuple[str, str]] = deque(maxlen=3)
         self._run_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
         self._command_epoch = 0
@@ -415,11 +467,12 @@ class VoiceAgent:
             self.session_id = current
             self.active_visual_device = None
             self.recent_view = None
+            self.recent_turns.clear()
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
 
     def _speak(self, message: str, *, audio: bool = True) -> None:
-        print(f"AGENT: {message}", flush=True)
+        print(console_safe(f"AGENT: {message}"), flush=True)
         if not audio or not self.feedback or not self.session_id:
             return
         try:
@@ -471,7 +524,9 @@ class VoiceAgent:
                 result = execute_step(name, arguments, cancel)
             else:
                 result = skill.execute(name, arguments)
-            if isinstance(result, (ToolImageResult, ToolFramesResult)):
+            if isinstance(result, (ToolImageResult, ToolFramesResult)) and not getattr(
+                skill, "historical_images", False
+            ):
                 self.recent_view = skill.identifier
                 self.recent_view_at = time.monotonic()
             return result
@@ -507,6 +562,7 @@ class VoiceAgent:
             if begin_workflow is not None:
                 begin_workflow()
         connected = self._connected_device()
+        recent_turns = tuple(self.recent_turns)
         frame = None
         if command in VISUAL_COMMANDS or (not connected and any(
             command in getattr(skill, "vision_phrases", ()) for skill in self.skills
@@ -528,6 +584,7 @@ class VoiceAgent:
                 recent_view=(self.recent_view if self.recent_view is not None
                              and time.monotonic() - self.recent_view_at < RECENT_VIEW_SECONDS else None),
                 glasses_available=self.session_id is not None,
+                recent_turns=recent_turns,
             ),
             execute=lambda decision, view: self._apply_decision(
                 decision, view, command_text, cancel, from_glasses=from_glasses,
@@ -660,6 +717,8 @@ class VoiceAgent:
                 reply = " ".join(results) if results else (
                     "Workflow stopped." if running else "No robot is connected."
                 )
+                reply = clean_agent_text(reply)
+                self.recent_turns.append(("stop", reply))
                 self._speak(reply, audio=audio)
                 record_event("response", {"text": reply})
                 return reply
@@ -711,7 +770,7 @@ class VoiceAgent:
                 return None
             self._active_cancel = cancel
             self.last_command, self.last_at = command, now
-        print(f"COMMAND: {command}", flush=True)
+        print(console_safe(f"COMMAND: {command}"), flush=True)
         record_event("command", {"text": command, "source": source})
         self._trace_run_id = None
         started = time.monotonic()
@@ -733,7 +792,9 @@ class VoiceAgent:
         if cancel.is_set():
             message = "Workflow stopped."
         else:
+            message = clean_agent_text(message)
             self._speak(message, audio=from_glasses)
+        self.recent_turns.append((command_text, message))
         record_event("response", {
             "run_id": self._trace_run_id, "text": message, "source": source,
             "duration_ms": round((time.monotonic() - started) * 1000),

@@ -11,7 +11,7 @@ Independent calls with known arguments may be returned in order. Get a tool resu
 choosing dependent steps. The workflow validates and executes calls sequentially and stops
 on failure or cancellation. When the request is fulfilled, answer in one plain sentence
 about the requested task: what happened, what remains uncertain, or what the user must do.
-Keep it under 25 words. Never recite raw tool output, JSON, tool names, network addresses,
+Keep it under 25 words unless the user asks for a list or report. Never recite raw tool output, JSON, tool names, network addresses,
 ports, stack errors, or diagnostic details. Mention measurements only when the user asks
 for them. Do not list status fields unless the user explicitly asks for a detailed status.
 Do not repeat actions whose outcome is uncertain.

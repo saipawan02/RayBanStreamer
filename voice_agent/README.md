@@ -9,6 +9,11 @@ agent's loopback listener on port 8093.
 
 The voice runtime lives in `agent.py`. At startup, `main.py` discovers packages under `voice_agent/skills/` and gives Gemini their function declarations and operating instructions. Each package contains instructions in `skills.md`, registration in `skill.py`, and device actions in `tools.py`.
 
+The agent supplies the last three completed user commands and final replies as context
+for follow-up requests. Tool calls and intermediate tool results are kept only within
+their own command. This short memory resets when the glasses session changes or the
+agent restarts.
+
 `workflow.py` runs one shared LangGraph for all skills. Gemini selects the tool calls
 for normal spoken requests. LangGraph executes the calls in order and gives Gemini their
 results before it selects more actions or replies. A run allows six tool calls
@@ -234,6 +239,13 @@ validates arguments against the returned schema and invokes one MCP tool, with
 `robot_status` checks before and after actions. No robot action is retried.
 Add `rospug` to `VOICE_AGENT_SKILLS` if that setting restricts enabled skills,
 then restart the agent. The robot must be reachable from the agent host.
+
+The separate `pugruns` skill reads RoSPug's recorded run reports from `PUGRUNS_URL`
+(default `http://192.168.1.6:8010`). It reads the server's live `/skill.md` and
+discovers read-only MCP report tools at `/mcp`. Set `PUGRUNS_TOKEN` only if that
+server requires bearer authentication. Include `pugruns` in `VOICE_AGENT_SKILLS`
+if you restrict enabled skills. Archived snapshots are labeled as historical
+views and do not change the agent's live camera viewpoint.
 
 ## Test without moving TonyPi
 

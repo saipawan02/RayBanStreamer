@@ -27,6 +27,10 @@ PHRASES = (
     "cast tony pie camera",
     "show the stream from tony pie",
     "project tonypi stream",
+    "cast rospug feed",
+    "cast rospug processed feed",
+    "show rospug camera",
+    "project robot dog feed",
     "stop projection",
     "stop projector",
     "projector status",
@@ -69,18 +73,32 @@ class CastProjectorSkill:
     identifier = "cast_projector"
     visual_description = "A Dangbei DBOD02 projector or a projected Makers Lab welcome slide."
 
-    def __init__(self, *, sink_name: str = "DBOD02", dry_run: bool = False):
+    def __init__(self, *, sink_name: str = "DBOD02", dry_run: bool = False,
+                 tonypi_feed_url: str = "http://192.168.1.7:8081/stream",
+                 rospug_feed_url: str = "http://192.168.1.6:8001"):
         self.tools = CastProjectorTools(sink_name=sink_name, dry_run=dry_run)
         self.phrases = PHRASES
         self.tool_schemas = TOOLS
-        self.stream_resources = []
+        self._fallback_streams = [
+            {"name": "TonyPi camera", "aliases": ("tonypi", "tony pie", "tony pi"),
+             "url": tonypi_feed_url},
+            {"name": "RoSPug processed feed", "aliases": (
+                "rospug", "ros pug", "robot dog", "pug", "rospug feed",
+                "rospug processed feed", "pug processed feed"),
+             "url": rospug_feed_url},
+        ]
+        self.stream_resources = list(self._fallback_streams)
 
     def bind_skills(self, skills) -> None:
         """Discover stream sources published by registered skills at startup."""
-        self.stream_resources = [
+        published = [
             resource for skill in skills if skill is not self
             for resource in getattr(skill, "stream_resources", ())
         ]
+        self.stream_resources = [*published, *(
+            resource for resource in self._fallback_streams
+            if not any(other["name"] == resource["name"] for other in published)
+        )]
         self.phrases = (*PHRASES, *(
             f"{verb} the stream from {alias}"
             for resource in self.stream_resources
@@ -160,4 +178,6 @@ def create_skill(settings: dict[str, str], *, dry_run: bool) -> CastProjectorSki
     return CastProjectorSkill(
         sink_name=settings.get("CAST_SINK_NAME", "DBOD02"),
         dry_run=dry_run,
+        tonypi_feed_url=f"http://{settings.get('TONYPI_HOST', '192.168.1.7')}:8081/stream",
+        rospug_feed_url=settings.get("ROSPUG_PROCESSED_FEED_URL", "http://192.168.1.6:8001"),
     )

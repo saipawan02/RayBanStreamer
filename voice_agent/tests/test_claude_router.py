@@ -11,6 +11,20 @@ from model_loader import load_model
 
 
 class ClaudeRouterTests(unittest.TestCase):
+    def test_previous_completed_turns_precede_current_command(self):
+        router = ClaudeRouter("test-key", "claude-test")
+        response = {"content": [{"type": "text", "text": "Follow-up answer."}],
+                    "stop_reason": "end_turn"}
+        with patch("claude_router.urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(json.dumps(response).encode())
+            router.route("tell me more", [], connected=None, frame=None,
+                         recent_turns=(("last run", "It was busy."),))
+            payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual([item["role"] for item in payload["messages"]],
+                         ["user", "assistant", "user"])
+        self.assertEqual(payload["messages"][1]["content"][0]["text"], "It was busy.")
+        self.assertEqual(payload["messages"][2]["content"][0]["text"], "tell me more")
+
     def test_provider_selection(self):
         self.assertIsInstance(load_model({"LLM_PROVIDER": "claude", "ANTHROPIC_API_KEY": "key"}),
                               ClaudeRouter)

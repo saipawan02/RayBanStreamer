@@ -5,7 +5,8 @@ import json
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from agent import GeminiError, GeminiRouter, TransientGeminiError, visual_skill
+from agent import (GeminiError, GeminiRouter, TransientGeminiError,
+                   previous_turn_steps, visual_skill)
 from prompt import SYSTEM_PROMPT, skill_catalog
 
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
@@ -37,7 +38,8 @@ class ClaudeRouter(GeminiRouter):
 
     def route(self, command: str, skills, *, connected: str | None, frame: bytes | None,
               history: list[dict] | None = None, timeout: float = 30,
-              recent_view: str | None = None, glasses_available: bool = True) -> dict | None:
+              recent_view: str | None = None, glasses_available: bool = True,
+              recent_turns: tuple[tuple[str, str], ...] = ()) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
         if visual and (glasses_available or frame is not None):
@@ -64,7 +66,8 @@ class ClaudeRouter(GeminiRouter):
             if frame is not None:
                 content.append({"type": "image", "data": base64.b64encode(frame).decode(),
                                 "mime_type": "image/jpeg"})
-            history = [{"type": "user_input", "content": content}]
+            history = [*previous_turn_steps(recent_turns),
+                       {"type": "user_input", "content": content}]
         messages: list[dict] = []
         for item in history:
             kind = item.get("type")

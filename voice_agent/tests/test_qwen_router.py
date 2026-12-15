@@ -9,6 +9,18 @@ from agent import QwenRouter
 
 
 class QwenRouterTests(unittest.TestCase):
+    def test_previous_completed_turns_precede_current_command(self):
+        router = QwenRouter("http://localhost:8080/v1/chat/completions", "qwen-test")
+        response = {"choices": [{"message": {"content": "Follow-up answer."}}]}
+        with patch("agent.urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(json.dumps(response).encode())
+            router.route("tell me more", [], connected=None, frame=None,
+                         recent_turns=(("last run", "It was busy."),))
+            payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual([item["role"] for item in payload["messages"]],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual(payload["messages"][2]["content"], "It was busy.")
+
     def test_tool_call_and_result_continue_in_chat_format(self):
         skill = type("Skill", (), {
             "identifier": "timer", "instructions": "Read the timer.",

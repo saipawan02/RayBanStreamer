@@ -26,7 +26,7 @@ class FakeRouter:
 
     def route(
         self, command, skills, *, connected, frame, history, timeout,
-        recent_view=None, glasses_available=True,
+        recent_view=None, glasses_available=True, recent_turns=(),
     ):
         self.calls.append((command, connected, frame))
         if history:
@@ -139,6 +139,33 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(module.spoken_reply("RoSPug is ready."), "RoSPug is ready.")
         self.assertEqual(module.spoken_reply("RoSPug did not confirm nav_start: TimeoutError"),
                          "I couldn't confirm that action. Please try again.")
+        report = ("Here's a summary of the last run:\n\nRun: five minutes\n\n"
+                  "Lab Overview Busy\nThe lab was busy, with five people near the dock.\n"
+                  "Equipment was active.")
+        self.assertEqual(module.spoken_reply(report),
+                         "The lab was busy, with five people near the dock.")
+
+    def test_report_reply_removes_markdown_before_display_and_speech(self):
+        report = ("**Run report:**\n- **Dock Front** — 4 people.\n"
+                  "* **Wood Wall** — quiet.\n1. [Snapshot](http://example.com/image.jpg)")
+        cleaned = module.clean_agent_text(report)
+        self.assertEqual(cleaned, "Run report:\nDock Front 4 people.\n"
+                         "Wood Wall quiet.\nSnapshot")
+        self.assertNotIn("*", module.spoken_reply(report))
+        self.assertNotIn("-", module.spoken_reply(report))
+        self.assertEqual(module.clean_agent_text("Offset: -3.5 m; range 1-2 m."),
+                         "Offset: minus 3.5 m; range 1 to 2 m.")
+        self.assertEqual(module.clean_agent_text("makers_lab_sign: 1–2 people"),
+                         "makers lab sign: 1 to 2 people")
+        self.assertEqual(module.clean_agent_text("🔵 **Dock Front** · 5 people ⚠️ → docked"),
+                         "Dock Front 5 people to docked")
+        with patch.object(module.sys, "stdout", SimpleNamespace(encoding="cp1252")):
+            self.assertEqual(module.console_safe("🔵"), "\\U0001f535")
+        router = Mock()
+        router.route.return_value = {"answer": report}
+        agent = module.VoiceAgent(router, self.skill, feedback=False)
+        with patch.object(module, "get_json", return_value={"sessions": []}):
+            self.assertEqual(agent.handle_text("What happened?"), cleaned)
 
     def test_control_room_text_routes_without_wake_word_or_glasses_session(self):
         router = Mock()
@@ -156,6 +183,34 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(router.route.call_args.args[0], "Are you ready?")
         self.assertTrue(running.feedback_queue.empty())
         records.assert_any_call("command", {"text": "are you ready", "source": "text"})
+
+    def test_last_three_commands_and_final_replies_are_retained(self):
+        router = Mock()
+        router.route.side_effect = [
+            {"answer": reply} for reply in ("First reply.", "Second reply.",
+                                             "Third reply.", "Fourth reply.", "Fifth reply.")
+        ]
+        agent = module.VoiceAgent(router, self.skill, feedback=False)
+        for command in ("first", "second", "third", "fourth", "follow up"):
+            agent.handle_text(command)
+        self.assertEqual(router.route.call_args.kwargs["recent_turns"], (
+            ("second", "Second reply."), ("third", "Third reply."),
+            ("fourth", "Fourth reply."),
+        ))
+        self.assertEqual(list(agent.recent_turns), [
+            ("third", "Third reply."), ("fourth", "Fourth reply."),
+            ("follow up", "Fifth reply."),
+        ])
+        self.assertEqual([step["type"] for step in module.previous_turn_steps(
+            tuple(agent.recent_turns))],
+            ["user_input", "model_output"] * 3)
+
+    def test_recent_turns_clear_when_glasses_session_changes(self):
+        self.agent.recent_turns.append(("previous", "Previous reply."))
+        self.agent.session_id = "session-one"
+        with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
+            self.agent._refresh_session()
+        self.assertFalse(self.agent.recent_turns)
 
     def test_stop_interrupts_motion_and_discards_commands_queued_before_it(self):
         moving = threading.Event()
@@ -443,6 +498,20 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(payload["input"][0]["content"][1]["type"], "image")
         self.assertIn("robot_action", {tool["name"] for tool in payload["tools"]})
         self.assertEqual(payload["generation_config"]["thinking_level"], "high")
+
+    def test_gemini_receives_only_previous_commands_and_final_replies(self):
+        response = io.BytesIO(b'{"steps":[{"type":"model_output","content":[{"type":"text","text":"More details."}]}]}')
+        with patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = response
+            module.GeminiRouter("test-key", "test-model").route(
+                "tell me more", [], connected=None, frame=None,
+                recent_turns=(("last run", "It was busy."),),
+            )
+            payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual([step["type"] for step in payload["input"]],
+                         ["user_input", "model_output", "user_input"])
+        self.assertEqual(payload["input"][1]["content"][0]["text"], "It was busy.")
+        self.assertEqual(payload["input"][2]["content"][0]["text"], "tell me more")
 
     def test_new_skill_uses_model_selected_tool_without_a_camera(self):
         tool = {

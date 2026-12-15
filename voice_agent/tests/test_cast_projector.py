@@ -102,6 +102,30 @@ class ProjectorTests(unittest.TestCase):
                 "Hey Glasses, cast the stream from TonyPi"), "started")
             cast.assert_called_once_with("http://192.168.1.9:8081/stream")
 
+    def test_both_configured_feeds_resolve_and_cast(self):
+        projector = CastProjectorSkill(
+            tonypi_feed_url="http://192.168.1.7:8081/stream",
+            rospug_feed_url="http://192.168.1.6:8001",
+        )
+        self.assertEqual(projector.resolve_stream("TonyPi camera"),
+                         "http://192.168.1.7:8081/stream")
+        self.assertEqual(projector.resolve_stream("RoSPug processed feed"),
+                         "http://192.168.1.6:8001")
+        self.assertEqual(projector.resolve_stream("robot dog feed"),
+                         "http://192.168.1.6:8001")
+        with patch.object(projector.tools, "start_cast_projector", return_value="started") as cast:
+            self.assertEqual(projector.execute("start_cast_projector", {
+                "source": "RoSPug processed feed",
+            }), "started")
+            cast.assert_called_once_with("http://192.168.1.6:8001")
+
+    def test_tonypi_published_feed_overrides_fallback(self):
+        projector = CastProjectorSkill()
+        robot = TonyPiSkill("192.168.1.77", dry_run=True)
+        projector.bind_skills([robot, projector])
+        self.assertEqual(projector.resolve_stream("TonyPi camera"),
+                         "http://192.168.1.77:8081/stream")
+
     def test_new_provider_can_publish_stream_without_projector_changes(self):
         provider = MagicMock()
         provider.stream_resources = [{"name": "Bench camera", "aliases": ("bench camera",),

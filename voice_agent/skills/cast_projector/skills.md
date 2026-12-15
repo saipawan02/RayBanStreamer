@@ -9,6 +9,13 @@ camera URL. Pass the registered name "TonyPi camera" as the source. The skill re
 Aliases such as “Tony Pi” and “Tony Pie” refer to the same source. Resolution selects
 the source; it does not assert that its camera service is online or start that service.
 
+The configured feeds are "TonyPi camera" at `http://<TONYPI_HOST>:8081/stream`
+(currently `http://192.168.1.7:8081/stream`) and "RoSPug processed feed" at
+`http://192.168.1.6:8001` by default. The latter is a browser page showing the
+processed RoSPug video. Use the registered name for spoken requests such as
+"cast RoSPug feed" or "show the robot dog feed". `ROSPUG_PROCESSED_FEED_URL`
+can override that URL. Neither source starts the camera service.
+
 For a request to start casting without a source, pass `sample`. Use
 `stop_cast_projector` to end the cast session. For the glasses camera or dashboard,
 pass `glasses stream`, `dashboard`, or `control room`. The skill opens the local Control Room at
