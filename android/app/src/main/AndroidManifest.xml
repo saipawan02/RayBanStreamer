@@ -21,6 +21,10 @@
             android:value="${mwdat_client_token}" />
 
         <activity
+            android:name=".ControlRoomActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".MainActivity"
             android:launchMode="singleTop"
             android:exported="true">

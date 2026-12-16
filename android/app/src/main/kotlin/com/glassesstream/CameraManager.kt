@@ -494,6 +494,7 @@ class CameraManager(
     fun setVideoUploadEnabled(enabled: Boolean) {
         uploadVideo = enabled
         Log.i(TAG, "Video upload ${if (enabled) "enabled" else "disabled"}")
+        if (enabled && _isStreaming.value && mediaUplink == null) initializeMediaUplink()
         if (_isStreaming.value) {
             updateUploadStatus()
         }
@@ -817,7 +818,7 @@ class CameraManager(
             )
         )
         .onSuccess { addedCamera ->
-            if (settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
+            if (uploadImu && settings.serverHost.isNotEmpty() && settings.wsToken.isNotEmpty()) {
                 initializeTelemetry()
             }
             camera = addedCamera
@@ -833,6 +834,9 @@ class CameraManager(
                     _isStreaming.value = (state == StreamState.STREAMING)
                     when (state) {
                         StreamState.STREAMING -> {
+                            if ((uploadVideo || uploadAudio) && mediaUplink == null) {
+                                initializeMediaUplink()
+                            }
                             updateUploadStatus()
                             // Start decoder when streaming begins
                             videoSurface?.let { startDecoder(it) }
@@ -856,7 +860,7 @@ class CameraManager(
             }
 
             // Initialize media uplink
-            if (mediaUplink == null) initializeMediaUplink()
+            if ((uploadVideo || uploadAudio) && mediaUplink == null) initializeMediaUplink()
 
             // Always start video pipeline (from glasses to phone)
             videoPipeline = VideoPipeline(context, sessionId, coroutineScope)
@@ -957,8 +961,7 @@ class CameraManager(
                 _status.value = "❌ Failed to start stream: ${error.description}"
             }
 
-            // Always start Motion/IMU from glasses
-            startMotion()
+            if (uploadImu) startMotion()
 
             // Update status based on what's being uploaded
             updateUploadStatus()

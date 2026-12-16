@@ -3,16 +3,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Glasses transcription test</title>
-<style>
-body{margin:0;background:#091320;color:#e8f0fb;font:17px/1.6 system-ui,sans-serif}
-main{max-width:900px;margin:40px auto;padding:0 24px}a{color:#85caff}
-h1{font-size:32px;margin-bottom:8px}.muted{color:#a6b5c8}
-#status{padding:16px;border:1px solid #34455c;border-radius:12px;margin:24px 0}
-.row{padding:18px;margin:12px 0;background:#132237;border-radius:12px;overflow-wrap:anywhere}
-.wake{color:#7cf4aa;border:1px solid #398853;background:#102d23}
-time{display:block;font-size:13px;color:#a6b5c8}.error{color:#ffaca7}
-button{background:#243c59;color:white;border:1px solid #4d6685;padding:10px 18px;border-radius:8px;cursor:pointer}
-</style>
+<link rel="stylesheet" href="/theme.css">
+<body class="transcription-page">
 <main>
 <a href="/">← Control Room</a>
 <h1>Glasses transcription test</h1>
@@ -50,7 +42,7 @@ row.append(text);rows.prepend(row);while(rows.children.length>150)rows.lastChild
 }
 if(seen.size>1000)seen=new Set(events.map(e=>JSON.stringify(e)));
 }catch(error){status.textContent='Unable to read events: '+error.message;}
-setTimeout(poll,400);
+setTimeout(poll, document.hidden ? 5000 : 1000);
 }poll();
 </script>
 </html>

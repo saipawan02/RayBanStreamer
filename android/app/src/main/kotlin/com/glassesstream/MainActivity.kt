@@ -57,6 +57,10 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_NAVIGATION = "com.glassesstream.NAVIGATION"
+    }
+
     private lateinit var statusText: TextView
     private lateinit var cameraStatusText: TextView
     private lateinit var frameCountText: TextView
@@ -65,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var agentReplyText: TextView
     private lateinit var listenButton: MaterialButton
     private lateinit var advancedControls: LinearLayout
+    private lateinit var homeScroll: ScrollView
+    private lateinit var sidebar: AppSidebar
     private val backendHandler = Handler(Looper.getMainLooper())
     private lateinit var manager: WearablesManager
     private lateinit var cameraManager: CameraManager
@@ -384,56 +390,15 @@ class MainActivity : AppCompatActivity() {
             requestListening()
         }
         voiceInvocations.handleIntent(intent)
-        val homeScroll = ScrollView(this).apply {
+        homeScroll = ScrollView(this).apply {
             isFillViewport = true
             setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.background))
         }
         val home = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dpToPx(20), dpToPx(24), dpToPx(20), dpToPx(32))
+            setPadding(dpToPx(20), dpToPx(8), dpToPx(20), dpToPx(32))
         }
         homeScroll.addView(home)
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(TextView(context).apply {
-                text = "MAKERS LAB"
-                textSize = 12f
-                letterSpacing = 0.18f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(context, R.color.accent))
-            })
-            addView(TextView(context).apply {
-                text = "Glasses"
-                textSize = 32f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            })
-        })
-        val settingsButton = MaterialButton(this).apply {
-            text = "Settings"
-            isAllCaps = false
-            cornerRadius = dpToPx(16)
-            backgroundTintList = ColorStateList.valueOf(
-                ContextCompat.getColor(context, R.color.surface_variant)
-            )
-            setTextColor(ContextCompat.getColor(context, R.color.primary))
-            setOnClickListener {
-                advancedControls.visibility =
-                    if (advancedControls.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                text = if (advancedControls.visibility == View.VISIBLE) "Close" else "Settings"
-                if (advancedControls.visibility == View.VISIBLE) {
-                    homeScroll.post { homeScroll.smoothScrollTo(0, advancedControls.top) }
-                }
-            }
-        }
-        header.addView(settingsButton)
-        home.addView(header)
 
         home.addView(createCard("Ready when you are") {
             addView(TextView(context).apply {
@@ -570,12 +535,19 @@ class MainActivity : AppCompatActivity() {
 
         advancedControls = createAdvancedControls(voiceStreamStatus).apply { visibility = View.GONE }
         advancedControls.addView(createMaterialButton("Back to assistant", R.color.button_neutral) {
-            advancedControls.visibility = View.GONE
-            settingsButton.text = "Settings"
-            homeScroll.post { homeScroll.smoothScrollTo(0, 0) }
+            showHome()
         })
         home.addView(advancedControls)
-        setContentView(homeScroll)
+        sidebar = AppSidebar(this, homeScroll, AppSidebar.Destination.HOME) { destination ->
+            when (destination) {
+                AppSidebar.Destination.HOME -> showHome()
+                AppSidebar.Destination.CONTROL_ROOM ->
+                    startActivity(Intent(this, ControlRoomActivity::class.java))
+                AppSidebar.Destination.SETTINGS -> showSettings()
+            }
+        }
+        setContentView(sidebar.root)
+        handleNavigationIntent(intent)
         updateListeningButton()
 
         // Observe status updates from manager
@@ -626,6 +598,33 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         voiceInvocations.handleIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
+    private fun handleNavigationIntent(intent: Intent) {
+        when (intent.getStringExtra(EXTRA_NAVIGATION)) {
+            AppSidebar.Destination.HOME.name -> showHome()
+            AppSidebar.Destination.SETTINGS.name -> showSettings()
+        }
+        intent.removeExtra(EXTRA_NAVIGATION)
+    }
+
+    private fun showHome() {
+        advancedControls.visibility = View.GONE
+        sidebar.select(AppSidebar.Destination.HOME)
+        homeScroll.post { homeScroll.smoothScrollTo(0, 0) }
+    }
+
+    private fun showSettings() {
+        advancedControls.visibility = View.VISIBLE
+        sidebar.select(AppSidebar.Destination.SETTINGS)
+        homeScroll.post { homeScroll.smoothScrollTo(0, advancedControls.top) }
+    }
+
+    override fun onBackPressed() {
+        if (::sidebar.isInitialized && sidebar.isOpen) sidebar.close()
+        else if (advancedControls.visibility == View.VISIBLE) showHome()
+        else super.onBackPressed()
     }
 
     override fun onStart() {
