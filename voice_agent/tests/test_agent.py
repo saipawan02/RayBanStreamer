@@ -177,19 +177,34 @@ class AgentTests(unittest.TestCase):
             release.set()
             live_agent.feedback_queue.join()
 
-    def test_long_status_has_a_short_spoken_reply(self):
+    def test_spoken_reply_keeps_details_within_word_limit(self):
         message = ("RoSPug is reachable and online at IP `192.168.1.5:8765`. "
                    "Here is its live status:\n- **Navigation:** active and localized.\n" * 20)
         spoken = module.spoken_reply(message)
-        self.assertEqual(spoken, "RoSPug is reachable and online.")
+        self.assertLess(len(spoken.split()), 50)
+        self.assertIn("Navigation: active and localized", spoken)
+        self.assertNotIn("192.168.1.5", spoken)
         self.assertEqual(module.spoken_reply("RoSPug is ready."), "RoSPug is ready.")
+        self.assertEqual(module.spoken_reply("TonyPi is ready."), "Tony Pie is ready.")
         self.assertEqual(module.spoken_reply("RoSPug did not confirm nav_start: TimeoutError"),
                          "I couldn't confirm that action. Please try again.")
         report = ("Here's a summary of the last run:\n\nRun: five minutes\n\n"
                   "Lab Overview Busy\nThe lab was busy, with five people near the dock.\n"
                   "Equipment was active.")
-        self.assertEqual(module.spoken_reply(report),
-                         "The lab was busy, with five people near the dock.")
+        self.assertIn("The lab was busy, with five people near the dock.",
+                      module.spoken_reply(report))
+
+    def test_spoken_reply_reads_a_requested_place_list(self):
+        answer = ("RoSPug can go to these named places:\n"
+                  "dock front\nwood wall\nmakers lab sign\nmakers lab end\n"
+                  "south east room\neast lounge\nnorth entrance\n"
+                  "north east desks\nprinter corner\n"
+                  "Tell me a place and RoSPug can go there.")
+        spoken = module.spoken_reply(answer)
+        self.assertLess(len(spoken.split()), 50)
+        self.assertIn("dock front", spoken)
+        self.assertIn("printer corner", spoken)
+        self.assertIn("north east desks", spoken)
 
     def test_all_final_replies_stay_below_fifty_words(self):
         long_reply = " ".join(f"word{index}" for index in range(80))

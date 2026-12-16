@@ -79,11 +79,11 @@ class WearablesManager(
 
         _status.value = when {
             regStateStr.contains("Unregistered", ignoreCase = true) ->
-                "⚠️ Not registered. Tap REGISTER to pair with Meta AI app."
+                "Not registered. Open Settings to pair with Meta AI."
             regStateStr.contains("Registered", ignoreCase = true) && deviceCount == 0 ->
                 "✅ Registered. Turn on glasses and ensure Bluetooth is enabled."
             deviceCount > 0 ->
-                "✅ Connected to $deviceCount device(s)"
+                "Glasses found: $deviceCount"
             else ->
                 "Status: $regStateStr, Devices: $deviceCount"
         }
@@ -120,7 +120,7 @@ class WearablesManager(
                 "Registration: $regStateStr\n" +
                 "Connected devices: 0\n\n" +
                 if (regStateStr.contains("Unregistered", ignoreCase = true)) {
-                    "Tap REGISTER button to pair with Meta AI app"
+                    "Open Settings to pair with Meta AI"
                 } else {
                     "Turn on your Ray-Ban Meta glasses\n" +
                     "Ensure Bluetooth is enabled\n" +

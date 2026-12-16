@@ -41,18 +41,18 @@ TOOLS = [
         "type": "function",
         "name": "start_cast_projector",
         "description": (
-            "Cast a sample, local PDF/file, web page, or browser-compatible live "
-            "stream to the projector"
+            "Cast the default Makers Lab image, a local PDF/file, web page, or "
+            "browser-compatible live stream to the projector"
         ),
         "parameters": {"type": "object", "properties": {
             "source": {
                 "type": "string",
                 "description": (
-                    "The exact published stream name (for example TonyPi camera), sample, "
-                    "glasses stream, or a URL or file path supplied by the user"
+                    "Omit for the default image. Otherwise use an exact published stream "
+                    "name, sample, glasses stream, or a user-supplied URL or file path"
                 ),
             },
-        }, "required": ["source"]},
+        }, "required": []},
     },
     {
         "type": "function",
@@ -71,7 +71,7 @@ TOOLS = [
 
 class CastProjectorSkill:
     identifier = "cast_projector"
-    visual_description = "A Dangbei DBOD02 projector or a projected Makers Lab welcome slide."
+    visual_description = "A Dangbei DBOD02 projector or the projected default Makers Lab image."
 
     def __init__(self, *, sink_name: str = "DBOD02", dry_run: bool = False,
                  tonypi_feed_url: str = "http://192.168.1.7:8081/stream",
@@ -140,7 +140,7 @@ class CastProjectorSkill:
     def validate_request(self, name: str, arguments: dict, command: str) -> str | None:
         if name != "start_cast_projector":
             return None
-        source = arguments.get("source")
+        source = arguments.get("source", "sample")
         if not isinstance(source, str):
             return "Tell me which source to cast."
         if (source.lower() in {"sample", "glasses stream", "dashboard", "control room"}

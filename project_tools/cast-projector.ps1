@@ -91,8 +91,9 @@ if ($HtmlPath) {
     $html = Get-Content -Raw -LiteralPath $HtmlPath
     $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($html)
 } elseif ($Sample) {
-    $html = $sampleHtml
-    $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($html)
+    $defaultImage = Join-Path $PSScriptRoot '..\voice_agent\skills\cast_projector\default_cast.png'
+    if (-not (Test-Path -LiteralPath $defaultImage -PathType Leaf)) { throw "Default projector image not found: $defaultImage" }
+    $sourceUrl = ([Uri](Resolve-Path -LiteralPath $defaultImage).Path).AbsoluteUri
 } elseif ($FilePath) {
     $resolvedPath = (Resolve-Path -LiteralPath $FilePath -ErrorAction Stop).Path
     if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) { throw "File not found: $FilePath" }
@@ -104,7 +105,9 @@ if ($HtmlPath) {
     $sourceUrl = 'data:text/html;charset=utf-8,' + [Uri]::EscapeDataString($sampleHtml)
     $navigationUrl = $Url
 } else {
-    throw 'Pass one source: -Sample, -HtmlPath <file.html>, -FilePath <file.pdf>, or -Url <http(s)-url>.'
+    $defaultImage = Join-Path $PSScriptRoot '..\voice_agent\skills\cast_projector\default_cast.png'
+    if (-not (Test-Path -LiteralPath $defaultImage -PathType Leaf)) { throw "Default projector image not found: $defaultImage" }
+    $sourceUrl = ([Uri](Resolve-Path -LiteralPath $defaultImage).Path).AbsoluteUri
 }
 
 $chrome = Get-ChromePath
@@ -116,7 +119,7 @@ $castSinkName = $SinkName
 try {
     $chromeProcess = Start-Process -FilePath $chrome -ArgumentList @(
         "--remote-debugging-port=$DevToolsPort", "--user-data-dir=$profile",
-        '--new-window', '--no-first-run', '--no-default-browser-check', $sourceUrl
+        '--new-window', '--kiosk', '--no-first-run', '--no-default-browser-check', $sourceUrl
     ) -PassThru
 
     if ($DevToolsPort -eq 0) {

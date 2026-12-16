@@ -108,11 +108,12 @@ class TonyPiSkill:
         "turn left", "turn right",
     })
     visual_description = (
-        "A white and black humanoid robot with a single round camera lens on its "
-        "small, boxy head. Its broad angular white chest has a black heartbeat-line "
-        "symbol. Exposed black rectangular servos and silver metal brackets form "
-        "the arm and leg joints. It has open claw-like hands and wide flat silver "
-        "feet. Identify TonyPi only when several of these features are visible."
+        "TonyPi is a humanoid: an upright white robot "
+        "standing on two legs, with two articulated arms and open claw-like hands. "
+        "It has a boxy white chest with a black pulse waveform, a small head with "
+        "one round camera lens, black rectangular joint servos, and broad flat "
+        "silver feet. Its upright two-arm, two-leg layout is the strongest cue. "
+        "Exposed servos or a camera alone do not distinguish it from RoSPug."
     )
 
     def __init__(

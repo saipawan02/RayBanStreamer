@@ -136,8 +136,8 @@ def console_safe(message: str) -> str:
     return message.encode(encoding, errors="backslashreplace").decode(encoding)
 
 
-def spoken_reply(message: str, limit: int = 180) -> str:
-    """Speak the task outcome, leaving detailed tool output in the activity log."""
+def spoken_reply(message: str) -> str:
+    """Speak the same concise answer shown in the control room."""
     plain = re.sub(
         r"\bat IP\s+`?(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?`?", "", message,
         flags=re.IGNORECASE,
@@ -148,28 +148,16 @@ def spoken_reply(message: str, limit: int = 180) -> str:
     plain = re.sub(r"\s*[-•]\s+", "; ", plain)
     lines = [re.sub(r"\s+([.!?])", r"\1", " ".join(line.split()).strip(" ,;:"))
              for line in plain.splitlines() if line.strip()]
-    plain = " ".join(lines)
+    plain = ", ".join(lines)
+    plain = re.sub(r"([.!?]), (?=\w)", r"\1 ", plain)
     plain = re.sub(r"\s+([.!?])", r"\1", plain)
     if re.search(r"\b(?:TimeoutError|HTTP Error|Traceback|urlopen error)\b", plain):
         return "I couldn't confirm that action. Please try again."
-    first = ""
-    for line in lines:
-        if re.search(r"[.!?](?:\s|$)", line):
-            first = re.split(r"(?<=[.!?])\s+", line, maxsplit=1)[0]
-            break
-    if not first:
-        first = plain
-    first = first.split("; ", 1)[0].strip(" ,;:")
-    if not first:
+    if not plain:
         return "I couldn't confirm the result."
-    if len(first) <= limit:
-        return first if first[-1] in ".!?" else first + "."
-    cut = first[:limit - 1]
-    if "," in cut[limit // 2:]:
-        cut = cut.rsplit(",", 1)[0]
-    else:
-        cut = cut.rsplit(" ", 1)[0]
-    return cut.rstrip(" ,;:") + "."
+    plain = re.sub(r"\bTonyPi\b", "Tony Pie", plain, flags=re.IGNORECASE)
+    plain = limit_agent_words(plain)
+    return plain if plain.endswith((".", "!", "?")) else plain + "."
 
 
 def visual_skill(skill) -> bool:

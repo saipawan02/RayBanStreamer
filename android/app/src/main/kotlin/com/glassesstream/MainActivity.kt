@@ -5,10 +5,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Bitmap
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -19,14 +21,13 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.widget.*
-import android.view.SurfaceHolder
-import android.view.SurfaceView
-import androidx.appcompat.widget.SwitchCompat
 import androidx.appcompat.app.AppCompatActivity
 import androidx.cardview.widget.CardView
 import androidx.core.app.ActivityCompat
@@ -35,7 +36,6 @@ import androidx.lifecycle.lifecycleScope
 import com.glassesstream.model.Settings
 import com.glassesstream.util.SettingsManager
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.tabs.TabLayout
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.meta.wearable.dat.core.Wearables
@@ -62,6 +62,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var frameCountText: TextView
     private lateinit var imuCountText: TextView
     private lateinit var backendSpeechStatus: TextView
+    private lateinit var agentReplyText: TextView
+    private lateinit var listenButton: MaterialButton
+    private lateinit var advancedControls: LinearLayout
     private val backendHandler = Handler(Looper.getMainLooper())
     private lateinit var manager: WearablesManager
     private lateinit var cameraManager: CameraManager
@@ -82,7 +85,7 @@ class MainActivity : AppCompatActivity() {
     private suspend fun captureWakeFrame(): ByteArray? {
         if (::wakePreview.isInitialized && wakePreview.isAvailable &&
             cameraManager.isCameraStreaming) {
-            val bitmap = wakePreview.bitmap
+            val bitmap = wakePreview.getBitmap(480, 640)
             if (bitmap != null) {
                 return ByteArrayOutputStream().use { output ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output)
@@ -171,15 +174,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val mainLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ContextCompat.getColor(context, R.color.background))
-        }
-        val voiceStatus = TextView(this).apply { text = "Voice listening idle" }
+        val voiceStatus = TextView(this).apply { text = "Ready to listen" }
+        val transcriptStatus = TextView(this).apply { text = "No transcript sent yet" }
         val transcriptionText = TextView(this).apply { text = "No speech heard yet" }
-        val commandFeedback = TextView(this).apply { text = "No voice command received yet" }
+        val commandFeedback = TextView(this).apply { text = "" }
         val voiceStreamStatus = TextView(this).apply { text = "Media stream idle" }
-        backendSpeechStatus = TextView(this).apply { text = "Backend messages offline" }
+        backendSpeechStatus = TextView(this).apply { text = "Audio ready when connected" }
         feedbackSpeech = TextToSpeech(this) { status ->
             feedbackSpeechReady = status == TextToSpeech.SUCCESS
             if (feedbackSpeechReady) {
@@ -239,6 +239,7 @@ class MainActivity : AppCompatActivity() {
         }
         cameraManager.onSpeakRequest = { id, text ->
             runOnUiThread {
+                if (::agentReplyText.isInitialized) agentReplyText.text = text
                 val audioManager = getSystemService(AudioManager::class.java)
                 val bluetoothOutput = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
@@ -332,7 +333,7 @@ class MainActivity : AppCompatActivity() {
         transcriptCue = TranscriptFeedbackTone(this, lifecycleScope)
         transcriptUplink = com.glassesstream.uplink.TranscriptUplink(
             lifecycleScope,
-            onStatus = { voiceStatus.text = it },
+            onStatus = { transcriptStatus.text = it },
             onDelivered = { transcriptCue.play() },
         ).also { it.enabled = true }
         speechManager = SpeechManager(
@@ -383,46 +384,127 @@ class MainActivity : AppCompatActivity() {
             requestListening()
         }
         voiceInvocations.handleIntent(intent)
-        val voiceTab = ScrollView(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-                addView(voiceStatus)
-            })
+        val homeScroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.background))
         }
-        val voiceControls = voiceTab.getChildAt(0) as LinearLayout
-        voiceControls.addView(Button(this).apply {
-            text = "Listen"
+        val home = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(20), dpToPx(24), dpToPx(20), dpToPx(32))
+        }
+        homeScroll.addView(home)
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addView(TextView(context).apply {
+                text = "MAKERS LAB"
+                textSize = 12f
+                letterSpacing = 0.18f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.accent))
+            })
+            addView(TextView(context).apply {
+                text = "Glasses"
+                textSize = 32f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            })
+        })
+        val settingsButton = MaterialButton(this).apply {
+            text = "Settings"
+            isAllCaps = false
+            cornerRadius = dpToPx(16)
+            backgroundTintList = ColorStateList.valueOf(
+                ContextCompat.getColor(context, R.color.surface_variant)
+            )
+            setTextColor(ContextCompat.getColor(context, R.color.primary))
             setOnClickListener {
-                lifecycleScope.launch {
-                    val permission = Wearables.checkPermissionStatus(Permission.MICROPHONE)
-                    if (permission.getOrNull() == PermissionStatus.Granted ||
-                        requestWearablesPermission(Permission.MICROPHONE) == PermissionStatus.Granted
-                    ) {
-                        val cameraPermission = Wearables.checkPermissionStatus(Permission.CAMERA)
-                        if (cameraPermission.getOrNull() != PermissionStatus.Granted) {
-                            requestWearablesPermission(Permission.CAMERA)
+                advancedControls.visibility =
+                    if (advancedControls.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                text = if (advancedControls.visibility == View.VISIBLE) "Close" else "Settings"
+                if (advancedControls.visibility == View.VISIBLE) {
+                    homeScroll.post { homeScroll.smoothScrollTo(0, advancedControls.top) }
+                }
+            }
+        }
+        header.addView(settingsButton)
+        home.addView(header)
+
+        home.addView(createCard("Ready when you are") {
+            addView(TextView(context).apply {
+                text = "Say Hey Glasses, then ask your question. A photo goes with each request."
+                textSize = 14f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            })
+            voiceStatus.textSize = 14f
+            voiceStatus.setTextColor(ContextCompat.getColor(context, R.color.primary))
+            addView(voiceStatus)
+            listenButton = createMaterialButton("Start listening", R.color.primary) {
+                if (listenRequested) {
+                    stopListening()
+                    cameraManager.stopSession()
+                    voiceStatus.text = "Ready to listen"
+                } else {
+                    lifecycleScope.launch {
+                        val microphoneStatus =
+                            Wearables.checkPermissionStatus(Permission.MICROPHONE).getOrNull()
+                        if (microphoneStatus == null) {
+                            voiceStatus.text = "Reconnect your glasses, then try again."
+                            return@launch
                         }
-                        transcriptionText.text = "Waiting for speech..."
-                        requestListening()
-                    } else {
-                        voiceStatus.text = "Glasses microphone access denied"
+                        val microphoneGranted = microphoneStatus == PermissionStatus.Granted ||
+                            requestWearablesPermission(Permission.MICROPHONE) == PermissionStatus.Granted
+                        if (microphoneGranted) {
+                            val cameraPermission = Wearables.checkPermissionStatus(Permission.CAMERA)
+                            if (cameraPermission.getOrNull() != null &&
+                                cameraPermission.getOrNull() != PermissionStatus.Granted
+                            ) {
+                                requestWearablesPermission(Permission.CAMERA)
+                            }
+                            transcriptionText.text = "Waiting for speech..."
+                            requestListening()
+                        } else {
+                            voiceStatus.text = "Allow microphone access in Meta AI, then try again."
+                        }
                     }
                 }
             }
+            addView(listenButton)
         })
-        voiceControls.addView(Button(this).apply {
-            text = "Test glasses cue"
-            setOnClickListener { transcriptCue.play() }
+
+        home.addView(createCard("Play replies on") {
+            val speechOutputGroup = RadioGroup(context).apply { orientation = RadioGroup.HORIZONTAL }
+            val glassesOption = RadioButton(context).apply {
+                id = View.generateViewId()
+                text = "Glasses"
+            }
+            val phoneOption = RadioButton(context).apply {
+                id = View.generateViewId()
+                text = "Phone"
+            }
+            speechOutputGroup.addView(glassesOption)
+            speechOutputGroup.addView(phoneOption)
+            speechOutputGroup.check(if (backendSpeechOnPhone) phoneOption.id else glassesOption.id)
+            speechOutputGroup.setOnCheckedChangeListener { _, checkedId ->
+                backendSpeechOnPhone = checkedId == phoneOption.id
+                transcriptPreferences.edit().putBoolean("backend_speech_on_phone", backendSpeechOnPhone).apply()
+            }
+            addView(speechOutputGroup)
         })
-        voiceControls.addView(TextView(this).apply { text = "Live transcription" })
-        voiceControls.addView(transcriptionText)
-        voiceControls.addView(commandFeedback)
-        voiceControls.addView(voiceStreamStatus)
+
         wakePreview = TextureView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dpToPx(240), dpToPx(426))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            isOpaque = false
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                    texture.setDefaultBufferSize(480, 640)
                     wakePreviewSurface = Surface(texture)
                     cameraManager.setSurface(wakePreviewSurface)
                 }
@@ -436,90 +518,65 @@ class MainActivity : AppCompatActivity() {
                 override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
             }
         }
-        voiceControls.addView(wakePreview)
-        voiceControls.addView(TextView(this).apply { text = "Agent response audio" })
-        val speechOutputGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-        }
-        val glassesOption = RadioButton(this).apply {
-            id = android.view.View.generateViewId()
-            text = "Glasses speaker"
-        }
-        val phoneOption = RadioButton(this).apply {
-            id = android.view.View.generateViewId()
-            text = "Phone speaker"
-        }
-        speechOutputGroup.addView(glassesOption)
-        speechOutputGroup.addView(phoneOption)
-        speechOutputGroup.check(if (backendSpeechOnPhone) phoneOption.id else glassesOption.id)
-        speechOutputGroup.setOnCheckedChangeListener { _, checkedId ->
-            backendSpeechOnPhone = checkedId == phoneOption.id
-            transcriptPreferences.edit().putBoolean("backend_speech_on_phone", backendSpeechOnPhone).apply()
-        }
-        voiceControls.addView(speechOutputGroup)
-        voiceControls.addView(backendSpeechStatus)
-        voiceControls.addView(Button(this).apply {
-            text = "Stop listening and streaming"
-            setOnClickListener {
-                stopListening()
-                cameraManager.stopSession()
-                voiceStatus.text = "Voice listening idle"
-            }
-        })
-
-        // Create TabLayout
-        val tabLayout = TabLayout(this).apply {
-            setBackgroundColor(ContextCompat.getColor(context, R.color.primary))
-            setTabTextColors(
-                ContextCompat.getColor(context, R.color.primary_light),
-                Color.WHITE
-            )
-            tabMode = TabLayout.MODE_SCROLLABLE
-            addTab(newTab().setText("Settings").setIcon(android.R.drawable.ic_menu_manage))
-            addTab(newTab().setText("Devices").setIcon(android.R.drawable.ic_menu_info_details))
-            addTab(newTab().setText("Stream").setIcon(android.R.drawable.ic_menu_camera))
-            addTab(newTab().setText("Status").setIcon(android.R.drawable.ic_menu_view))
-            addTab(newTab().setText("Voice").setIcon(android.R.drawable.ic_btn_speak_now))
-            mainLayout.addView(this)
-        }
-
-        // Create content container for tabs
-        val tabContentContainer = FrameLayout(this).apply {
-            id = android.R.id.content
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            )
-            mainLayout.addView(this)
-        }
-
-        // Create tab contents
-        val settingsTab = createSettingsTab()
-        val devicesTab = createDevicesTab()
-        val streamTab = createStreamTab()
-        val statusTab = createStatusTab()
-
-        // Show settings tab by default
-        tabContentContainer.removeAllViews()
-        tabContentContainer.addView(settingsTab)
-
-        // Handle tab selection
-        tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-            override fun onTabSelected(tab: TabLayout.Tab) {
-                tabContentContainer.removeAllViews()
-                when (tab.position) {
-                    0 -> tabContentContainer.addView(settingsTab)
-                    1 -> tabContentContainer.addView(devicesTab)
-                    2 -> tabContentContainer.addView(streamTab)
-                    3 -> tabContentContainer.addView(statusTab)
-                    4 -> tabContentContainer.addView(voiceTab)
+        home.addView(createCard("Your view") {
+            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(FrameLayout(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dpToPx(132), dpToPx(176))
+                background = GradientDrawable().apply {
+                    setColor(ContextCompat.getColor(context, R.color.surface_variant))
+                    cornerRadius = dpToPx(14).toFloat()
                 }
-            }
-            override fun onTabUnselected(tab: TabLayout.Tab) {}
-            override fun onTabReselected(tab: TabLayout.Tab) {}
+                clipToOutline = true
+                addView(TextView(context).apply {
+                    text = "Camera preview"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                })
+                addView(wakePreview)
+            })
+            row.addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dpToPx(14), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                transcriptionText.textSize = 16f
+                transcriptionText.maxLines = 4
+                transcriptionText.setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                addView(transcriptionText)
+                transcriptStatus.textSize = 12f
+                transcriptStatus.setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                addView(transcriptStatus)
+            })
+            addView(row)
+            commandFeedback.textSize = 13f
+            commandFeedback.setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            addView(commandFeedback)
         })
 
-        setContentView(mainLayout)
+        agentReplyText = TextView(this).apply {
+            text = "Replies will appear here."
+            textSize = 16f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+        }
+        home.addView(createCard("Agent reply") {
+            addView(agentReplyText)
+            backendSpeechStatus.textSize = 12f
+            backendSpeechStatus.setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            addView(backendSpeechStatus)
+        })
+
+        advancedControls = createAdvancedControls(voiceStreamStatus).apply { visibility = View.GONE }
+        advancedControls.addView(createMaterialButton("Back to assistant", R.color.button_neutral) {
+            advancedControls.visibility = View.GONE
+            settingsButton.text = "Settings"
+            homeScroll.post { homeScroll.smoothScrollTo(0, 0) }
+        })
+        home.addView(advancedControls)
+        setContentView(homeScroll)
+        updateListeningButton()
 
         // Observe status updates from manager
         lifecycleScope.launch {
@@ -741,12 +798,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestListening() {
         listenRequested = true
+        updateListeningButton()
         startListeningIfRequested()
     }
 
     private fun stopListening() {
         listenRequested = false
+        updateListeningButton()
         speechManager.stop()
+    }
+
+    private fun updateListeningButton() {
+        if (!::listenButton.isInitialized) return
+        runOnUiThread {
+            listenButton.text = if (listenRequested) "Stop listening" else "Start listening"
+            listenButton.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(
+                this, if (listenRequested) R.color.button_stop else R.color.primary
+            ))
+        }
     }
 
     private fun startListeningIfRequested() {
@@ -757,255 +826,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun createSettingsTab(): ScrollView {
-        return ScrollView(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-
-                addView(createCard("Server Configuration") {
-                    addView(TextView(context).apply {
-                        text = "Configure the server connection details"
-                        textSize = 14f
-                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                        setPadding(0, 0, 0, dpToPx(16))
-                    })
-
-                    addView(createTextInputLayout("Server Host", "192.168.1.100").also {
-                        serverHostInput = it.editText as TextInputEditText
-                    })
-                    addView(createTextInputLayout("WebSocket Token", "your-token-here").also {
-                        wsTokenInput = it.editText as TextInputEditText
-                    })
-                    addView(createMaterialButton("Save Settings", R.color.primary) {
-                        lifecycleScope.launch {
-                            val host = serverHostInput.text.toString()
-                            val token = wsTokenInput.text.toString()
-                            android.util.Log.i("MainActivity", "Saving settings: host=$host, token=${if(token.isNotEmpty()) "***" else "empty"}")
-                            settingsManager.updateServerConfig(host, token)
-                            val newSettings = settingsManager.settingsFlow.first()
-                            cameraManager.updateSettings(newSettings)
-                            android.util.Log.i("MainActivity", "Settings applied to CameraManager")
-                            Toast.makeText(this@MainActivity, "Settings saved successfully!", Toast.LENGTH_SHORT).show()
-                        }
-                    })
+    private fun createAdvancedControls(voiceStreamStatus: TextView): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(createCard("Laptop connection") {
+                addView(createTextInputLayout("Laptop address", "192.168.1.32").also {
+                    serverHostInput = it.editText as TextInputEditText
                 })
-
-                lifecycleScope.launch {
-                    settingsManager.settingsFlow.collect { settings ->
-                        serverHostInput.setText(settings.serverHost)
-                        wsTokenInput.setText(settings.wsToken)
+                addView(createTextInputLayout("Connection token", "Token from laptop").also {
+                    wsTokenInput = it.editText as TextInputEditText
+                    wsTokenInput.inputType = InputType.TYPE_CLASS_TEXT or
+                        InputType.TYPE_TEXT_VARIATION_PASSWORD
+                })
+                addView(createMaterialButton("Save connection", R.color.primary) {
+                    lifecycleScope.launch {
+                        val host = serverHostInput.text.toString().trim()
+                        val token = wsTokenInput.text.toString().trim()
+                        if (host.isBlank() || token.isBlank()) {
+                            Toast.makeText(this@MainActivity, "Enter the laptop address and token", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        settingsManager.updateServerConfig(host, token)
+                        cameraManager.updateSettings(settingsManager.settingsFlow.first())
+                        Toast.makeText(this@MainActivity, "Connection saved", Toast.LENGTH_SHORT).show()
                     }
+                })
+            })
+            lifecycleScope.launch {
+                val settings = settingsManager.settingsFlow.first()
+                serverHostInput.setText(settings.serverHost)
+                wsTokenInput.setText(settings.wsToken)
+            }
+
+            addView(createCard("Glasses") {
+                addView(createMaterialButton("Pair or reconnect glasses", R.color.primary) {
+                    manager.startRegistration(this@MainActivity)
+                })
+            })
+            addView(createCard("Full stream") {
+                voiceStreamStatus.textSize = 13f
+                voiceStreamStatus.setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                addView(voiceStreamStatus)
+                addView(createMaterialButton("Start full stream", R.color.button_start) {
+                    cameraManager.startSession()
+                    cameraManager.startStreaming()
+                })
+                addView(createMaterialButton("Stop full stream", R.color.button_neutral) {
+                    cameraManager.stopStreaming()
+                })
+            })
+            addView(createCard("Diagnostics") {
+                statusText = TextView(context).apply {
+                    text = "Initializing glasses..."
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 }
-            })
-        }
-    }
-
-    private fun createDevicesTab(): ScrollView {
-        return ScrollView(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-
-                addView(createCard("Ray-Ban Meta Glasses") {
-                    addView(TextView(context).apply {
-                        text = "Manage your Ray-Ban Meta glasses connection"
-                        textSize = 14f
-                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                        setPadding(0, 0, 0, dpToPx(16))
-                    })
-
-                    addView(createMaterialButton("Register with Glasses", R.color.primary) {
-                        manager.startRegistration(this@MainActivity)
-                        Toast.makeText(this@MainActivity, "Opening Meta AI app...", Toast.LENGTH_SHORT).show()
-                    })
-                    addView(createMaterialButton("Check Devices", R.color.button_neutral) {
-                        val info = manager.getDeviceList()
-                        statusText.text = info
-                        statusText.setBackgroundColor(ContextCompat.getColor(context, R.color.warning_light))
-                    })
-                    addView(createMaterialButton("Request Camera Access", R.color.accent) {
-                        lifecycleScope.launch {
-                            statusText.text = "Requesting camera permission..."
-                            statusText.setBackgroundColor(ContextCompat.getColor(context, R.color.surface_variant))
-                            val status = requestWearablesPermission(Permission.CAMERA)
-                            statusText.text = "Camera permission: $status"
-                            statusText.setBackgroundColor(
-                                if (status == PermissionStatus.Granted)
-                                    ContextCompat.getColor(context, R.color.success_light)
-                                else
-                                    ContextCompat.getColor(context, R.color.error_light)
-                            )
-                        }
-                    })
-                    addView(createMaterialButton("Request Microphone Access", R.color.accent) {
-                        lifecycleScope.launch {
-                            statusText.text = "Requesting microphone permission..."
-                            statusText.setBackgroundColor(ContextCompat.getColor(context, R.color.surface_variant))
-                            val status = requestWearablesPermission(Permission.MICROPHONE)
-                            statusText.text = "Microphone permission: $status"
-                            statusText.setBackgroundColor(
-                                if (status == PermissionStatus.Granted)
-                                    ContextCompat.getColor(context, R.color.success_light)
-                                else
-                                    ContextCompat.getColor(context, R.color.error_light)
-                            )
-                        }
-                    })
-                    addView(createMaterialButton("Update Firmware", R.color.info) {
-                        val success = manager.openFirmwareUpdate(this@MainActivity)
-                        if (success) {
-                            Toast.makeText(this@MainActivity, "Opening firmware update...", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(this@MainActivity, "No update available", Toast.LENGTH_SHORT).show()
-                        }
-                    })
-                })
-            })
-        }
-    }
-
-    private fun createStreamTab(): ScrollView {
-        return ScrollView(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-
-                addView(createCard("Live Preview") {
-                    val surfaceView = SurfaceView(this@MainActivity).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            dpToPx(252),
-                            dpToPx(448)
-                        ).apply {
-                            gravity = Gravity.CENTER_HORIZONTAL
-                            setMargins(0, dpToPx(8), 0, dpToPx(8))
-                        }
-                        setZOrderOnTop(true)
-
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                holder.setFixedSize(504, 896)
-                                cameraManager.setSurface(holder.surface)
-                            }
-                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                cameraManager.setSurface(null)
-                            }
-                        })
-                    }
-                    addView(surfaceView)
-                })
-
-                addView(createCard("Camera Status") {
-                    cameraStatusText = TextView(this@MainActivity).apply {
-                        text = "Camera: Ready"
-                        textSize = 16f
-                        setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
-                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                        setBackgroundColor(ContextCompat.getColor(context, R.color.surface_variant))
-                    }
-                    addView(cameraStatusText)
-                })
-
-                addView(createCard("Server Upload Configuration") {
-                    addView(TextView(context).apply {
-                        text = "Control what data is sent to server\n(All streams active on phone)"
-                        textSize = 13f
-                        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                        setPadding(0, 0, 0, dpToPx(12))
-                    })
-
-                    // Video Toggle
-                    val videoSwitch = SwitchCompat(context).apply {
-                        text = "📹 Upload Video to Server"
-                        textSize = 16f
-                        isChecked = true
-                        setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
-                        setOnCheckedChangeListener { _, isChecked ->
-                            cameraManager.setVideoUploadEnabled(isChecked)
-                            if (isChecked) {
-                                Toast.makeText(context, "Video upload ON", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "Video upload OFF (saves bandwidth)", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    addView(videoSwitch)
-
-                    addView(TextView(context).apply {
-                        text = "Stream commands stay on phone. Other Hey Glasses requests go to laptop as transcripts until voice upload starts."
-                    })
-
-                    // IMU Toggle
-                    val imuSwitch = SwitchCompat(context).apply {
-                        text = "📊 Upload IMU to Server"
-                        textSize = 16f
-                        isChecked = true
-                        setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
-                        setOnCheckedChangeListener { _, isChecked ->
-                            cameraManager.setImuUploadEnabled(isChecked)
-                            if (isChecked) {
-                                Toast.makeText(context, "IMU upload ON", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "IMU upload OFF", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    addView(imuSwitch)
-                })
-
-                addView(createCard("Streaming Controls") {
-                    addView(createMaterialButton("Start Session", R.color.primary) {
-                        cameraManager.startSession()
-                    })
-
-                    addView(createMaterialButton("▶ Start Streaming", R.color.button_start) {
-                        cameraManager.startStreaming()
-                    })
-
-                    addView(createMaterialButton("⏹ Stop Streaming", R.color.button_stop) {
-                        cameraManager.stopStreaming()
-                    })
-                })
-            })
-        }
-    }
-
-    private fun createStatusTab(): ScrollView {
-        return ScrollView(this).apply {
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-
-                addView(createCard("System Status") {
-                    statusText = TextView(this@MainActivity).apply {
-                        text = "Initializing..."
-                        textSize = 16f
-                        setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
-                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                        setBackgroundColor(ContextCompat.getColor(context, R.color.surface_variant))
-                        minHeight = dpToPx(120)
-                    }
-                    addView(statusText)
-                })
-
-                addView(createCard("Statistics") {
-                    frameCountText = TextView(this@MainActivity).apply {
-                        text = "Frames: 0"
-                        textSize = 16f
-                        setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
-                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                    }
-                    addView(frameCountText)
-
-                    imuCountText = TextView(this@MainActivity).apply {
-                        text = "IMU samples: 0"
-                        textSize = 16f
-                        setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
-                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                    }
-                    addView(imuCountText)
-                })
+                cameraStatusText = TextView(context).apply {
+                    text = "Camera idle"
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                }
+                frameCountText = TextView(context).apply { text = "Frames: 0" }
+                imuCountText = TextView(context).apply { text = "IMU samples: 0" }
+                addView(statusText)
+                addView(cameraStatusText)
+                addView(frameCountText)
+                addView(imuCountText)
             })
         }
     }
@@ -1022,18 +906,18 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 setMargins(0, 0, 0, dpToPx(16))
             }
-            cardElevation = dpToPx(4).toFloat()
-            radius = dpToPx(8).toFloat()
+            cardElevation = dpToPx(2).toFloat()
+            radius = dpToPx(18).toFloat()
             setCardBackgroundColor(ContextCompat.getColor(context, R.color.surface))
 
             val cardLayout = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dpToPx(16), dpToPx(16), dpToPx(16), dpToPx(16))
+                setPadding(dpToPx(18), dpToPx(18), dpToPx(18), dpToPx(18))
 
                 // Add title
                 addView(TextView(context).apply {
                     text = title
-                    textSize = 18f
+                    textSize = 17f
                     setTypeface(null, android.graphics.Typeface.BOLD)
                     setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                     setPadding(0, 0, 0, dpToPx(12))
@@ -1074,10 +958,12 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, dpToPx(8), 0, dpToPx(8))
             }
             this.text = text
-            textSize = 14f
-            setBackgroundColor(ContextCompat.getColor(context, colorRes))
+            textSize = 15f
+            isAllCaps = false
+            minHeight = dpToPx(52)
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(context, colorRes))
             setTextColor(Color.WHITE)
-            cornerRadius = dpToPx(8)
+            cornerRadius = dpToPx(14)
             setOnClickListener { onClick() }
         }
     }
@@ -1113,7 +999,7 @@ class MainActivity : AppCompatActivity() {
         voiceInvocations.start()
         startListeningIfRequested()
         android.os.Handler(mainLooper).postDelayed({
-            statusText.text = "✅ SDK Ready!\n\nTap CHECK DEVICES button to test."
+            statusText.text = "Glasses services ready"
             statusText.setBackgroundColor(ContextCompat.getColor(this, R.color.success_light))
         }, 500)
     }

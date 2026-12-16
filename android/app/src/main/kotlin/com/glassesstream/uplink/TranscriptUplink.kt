@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import android.util.Base64
+import android.util.Log
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -38,6 +39,7 @@ class TranscriptUplink(
             for (item in pending) {
                 if (!enabled || item.generation != generation) continue
                 if (clocks.elapsedRealtimeNanos() - item.capturedAt > 3_000_000_000L) {
+                    Log.w("TranscriptUplink", "Discarded stale transcript id=${item.id}")
                     onStatus("Old transcript discarded: laptop connection too slow")
                     continue
                 }
@@ -51,13 +53,15 @@ class TranscriptUplink(
                             .url("$scheme://${item.host}:8090/api/agent/transcript")
                             .post(body.toRequestBody("application/json".toMediaType())).build()
                         client.newCall(request).execute().use { response ->
+                            Log.i("TranscriptUplink", "Transcript id=${item.id} HTTP ${response.code}")
                             response.isSuccessful to (if (response.isSuccessful) {
                                 "Transcript delivered to laptop"
                             } else {
                                 "Transcript upload failed (HTTP ${response.code})"
                             })
                         }
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        Log.w("TranscriptUplink", "Transcript id=${item.id} upload failed", error)
                         false to "Transcript upload failed: laptop unavailable"
                     }
                 }
@@ -80,6 +84,7 @@ class TranscriptUplink(
             onStatus("Configure the server host before uploading transcripts")
         } else if (pending.trySend(Pending(host, activated, jpeg, UUID.randomUUID().toString(),
                        generation, clocks.elapsedRealtimeNanos())).isFailure) {
+            Log.w("TranscriptUplink", "Transcript upload queue full")
             onStatus("Transcript upload queue full")
         }
     }

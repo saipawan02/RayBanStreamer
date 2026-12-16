@@ -36,7 +36,7 @@ class SpeechManager(
             if (Wearables.checkPermissionStatus(Permission.MICROPHONE)
                     .getOrDefault(PermissionStatus.Denied) != PermissionStatus.Granted
             ) {
-                onStatus("Grant glasses microphone access in Devices, then select Listen.")
+                onStatus("Allow glasses microphone access in Meta AI, then tap Start listening.")
                 return@launch
             }
             val session = openSession()

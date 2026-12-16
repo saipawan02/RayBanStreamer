@@ -19,7 +19,11 @@ from uuid import UUID, uuid4
 
 from timestamped_publisher import TimestampedPublisher
 
-LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
+_script_parents = Path(__file__).resolve().parents
+_default_log_dir = (
+    _script_parents[2] / "logs" if len(_script_parents) > 2 else Path("/tmp/glasses-relay-logs")
+)
+LOG_DIR = Path(os.environ.get("RELAY_LOG_DIR", str(_default_log_dir)))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(

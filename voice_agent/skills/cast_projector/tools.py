@@ -30,11 +30,14 @@ class CastProjectorTools:
         source = source.strip()
         if not source:
             source = "sample"
+        source_label = "default image" if source.lower() == "sample" else source
         with self._lock:
             script = Path(__file__).resolve().parents[3] / "project_tools" / "cast-projector.ps1"
             if not script.is_file():
                 return ToolFailure("The projector helper is missing from the repository.")
             if source.lower() == "sample":
+                if not Path(__file__).with_name("default_cast.png").is_file():
+                    return ToolFailure("The default projector image is missing.")
                 source_args = ["-Sample"]
             elif urlparse(source).scheme in {"http", "https"}:
                 source_args = ["-Url", source]
@@ -50,7 +53,7 @@ class CastProjectorTools:
                 if isinstance(stopped, ToolFailure):
                     return stopped
             if self.dry_run:
-                return f"Dry run: would cast {source} to {self.sink_name}."
+                return f"Dry run: would cast {source_label} to {self.sink_name}."
             try:
                 logs_root = Path(__file__).resolve().parents[3] / "logs"
                 logs_root.mkdir(parents=True, exist_ok=True)
@@ -77,7 +80,7 @@ class CastProjectorTools:
                     text=True,
                 )
                 output.close()
-                self.source = source
+                self.source = source_label
             except OSError:
                 self.process = None
                 return ToolFailure("I could not start the Windows projector helper.")
@@ -85,7 +88,7 @@ class CastProjectorTools:
         while time.monotonic() < deadline:
             log = self.log_path.read_text(encoding="utf-8", errors="replace")
             if "CAST_READY" in log:
-                return f"Chrome started casting {source} to {self.sink_name}."
+                return f"Chrome started casting {source_label} to {self.sink_name}."
             if not self.active:
                 errors = [line.partition("CAST_ERROR ")[2] for line in log.splitlines()
                           if "CAST_ERROR " in line]

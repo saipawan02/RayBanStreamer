@@ -48,7 +48,14 @@ TOOL_SCHEMAS = [
 class RoSPugSkill:
     identifier = "rospug"
     target_aliases = ("rospug", "ros pug")
-    visual_description = "RoSPug is a small four-legged robot dog, unlike the upright humanoid TonyPi."
+    visual_description = (
+        "RoSPug is a quadruped: a low, horizontal silver "
+        "robot with four long jointed legs and small dark feet. A camera points "
+        "forward from the front of the body, a short black cylindrical LiDAR sits "
+        "above it, and a rectangular metal computer enclosure sits on its back. "
+        "The four-legged body is the strongest cue. Exposed servos or a camera "
+        "alone do not distinguish it from TonyPi."
+    )
     visually_identifiable = True
     phrases = ("rospug", "ros pug", "rospug status", "is rospug connected",
                "what can rospug do")

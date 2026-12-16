@@ -37,6 +37,13 @@ class ProjectorTests(unittest.TestCase):
             )
         self.assertIs(self.agent.skill, self.projector)
 
+    def test_unspecified_source_uses_default_image(self):
+        self.assertEqual(self.projector.tool_schemas[0]["parameters"]["required"], [])
+        with patch.object(self.projector.tools, "start_cast_projector", return_value="started") as cast:
+            self.assertEqual(self.projector.execute("start_cast_projector", {}), "started")
+            cast.assert_called_once_with("sample")
+        self.assertIn("would cast default image", CastProjectorTools(dry_run=True).start_cast_projector())
+
     def test_gemini_selects_projector_stop(self):
         self.select_tool("stop_cast_projector", {})
         self.projector.tools.process = MagicMock()
@@ -145,7 +152,7 @@ class ProjectorTests(unittest.TestCase):
         previous.wait.assert_called_once_with(timeout=8)
         self.assertIsNone(tools.process)
         self.assertEqual(tools.source, "")
-        self.assertIn("would cast sample", reply)
+        self.assertIn("would cast default image", reply)
 
     def test_invalid_replacement_keeps_previous_cast(self):
         tools = CastProjectorTools(dry_run=True)

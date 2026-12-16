@@ -751,7 +751,7 @@ class CameraManager(
         Log.i(TAG, "[DAT_PERMISSION] Camera permission: $cameraStatus")
 
         if (!cameraStatus.isSuccess || cameraStatus.getOrNull() != PermissionStatus.Granted) {
-            _status.value = "❌ Camera permission required. Grant in Devices tab."
+            _status.value = "Camera access needed. Tap Start listening to request it."
             Log.e(TAG, "[DAT_PERMISSION] Camera permission not granted")
             return false
         }
@@ -762,7 +762,7 @@ class CameraManager(
             Log.i(TAG, "[DAT_PERMISSION] Microphone permission: $micStatus")
 
             if (!micStatus.isSuccess || micStatus.getOrNull() != PermissionStatus.Granted) {
-                _status.value = "❌ Microphone permission required for audio. Grant in Devices tab."
+                _status.value = "Microphone access needed in Meta AI."
                 Log.e(TAG, "[DAT_PERMISSION] Microphone permission not granted")
                 return false
             }
