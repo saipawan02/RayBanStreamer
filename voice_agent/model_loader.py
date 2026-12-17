@@ -2,6 +2,7 @@
 
 from agent import GeminiRouter, QwenRouter
 from claude_router import ClaudeRouter
+from minicpm_router import MiniCPMRouter
 
 
 def load_model(settings: dict[str, str], *, provider: str | None = None,
@@ -19,4 +20,9 @@ def load_model(settings: dict[str, str], *, provider: str | None = None,
         return ClaudeRouter(settings.get("ANTHROPIC_API_KEY") or settings.get("CLAUDE_API_KEY", ""),
                             model or settings.get("CLAUDE_MODEL", "claude-sonnet-4-6"),
                             settings.get("CLAUDE_EFFORT", "low"))
-    raise ValueError(f"Unsupported LLM_PROVIDER: {selected}. Use gemini, qwen, or claude.")
+    if selected == "minicpm":
+        return MiniCPMRouter(settings.get("MINICPM_URL", "https://192.168.1.2:8006"),
+                             insecure=settings.get("MINICPM_INSECURE", "0") == "1",
+                             token=settings.get("MINICPM_TOKEN", ""),
+                             max_new_tokens=int(settings.get("MINICPM_MAX_NEW_TOKENS", "512")))
+    raise ValueError(f"Unsupported LLM_PROVIDER: {selected}. Use gemini, qwen, claude, or minicpm.")

@@ -20,9 +20,6 @@
             android:name="com.meta.wearable.mwdat.CLIENT_TOKEN"
             android:value="${mwdat_client_token}" />
 
-        <activity
-            android:name=".ControlRoomActivity"
-            android:exported="false" />
 
         <activity
             android:name=".MainActivity"

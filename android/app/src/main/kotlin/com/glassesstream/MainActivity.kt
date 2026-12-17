@@ -71,6 +71,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var advancedControls: LinearLayout
     private lateinit var homeScroll: ScrollView
     private lateinit var sidebar: AppSidebar
+    // Control Room is an overlay page, not another Activity: Home keeps running underneath.
+    private lateinit var controlRoomPage: LinearLayout
+    private lateinit var controlRoomStatus: TextView
+    private var controlRoomWeb: android.webkit.WebView? = null
+    private var controlRoomLoadedHost: String? = null
+    private var controlRoomFailed = false
     private val backendHandler = Handler(Looper.getMainLooper())
     private lateinit var manager: WearablesManager
     private lateinit var cameraManager: CameraManager
@@ -353,7 +359,13 @@ class MainActivity : AppCompatActivity() {
                     if (!isFinal && activated != null && wakePhotoJob == null) {
                         wakePhotoJob = lifecycleScope.async { captureWakeFrame() }
                     }
-                    if (isFinal && activated != null &&
+                    // Local speech never stops. Stream commands are handled on the phone (onCommand below).
+                    // Transcripts go to the laptop whenever no voice stream is uploading audio;
+                    // while one is, the laptop transcribes that audio itself, so skip the duplicate.
+                    if (isFinal && activated != null && cameraManager.isVoiceUploading) {
+                        wakePhotoJob?.cancel()
+                        wakePhotoJob = null
+                    } else if (isFinal && activated != null &&
                         !localStreamCommand(commandClassifier.classify(transcript))) {
                         val pendingPhoto = wakePhotoJob
                         wakePhotoJob = null
@@ -538,11 +550,26 @@ class MainActivity : AppCompatActivity() {
             showHome()
         })
         home.addView(advancedControls)
-        sidebar = AppSidebar(this, homeScroll, AppSidebar.Destination.HOME) { destination ->
+        controlRoomStatus = TextView(this).apply {
+            text = "Loading Control Room..."
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+        }
+        controlRoomPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(16), dpToPx(16), dpToPx(16), 0)
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.background))
+            isClickable = true  // do not pass touches through to the home page underneath
+            visibility = View.GONE
+            addView(controlRoomStatus)
+        }
+        val pages = FrameLayout(this).apply {
+            addView(homeScroll, FrameLayout.LayoutParams(-1, -1))
+            addView(controlRoomPage, FrameLayout.LayoutParams(-1, -1))
+        }
+        sidebar = AppSidebar(this, pages, AppSidebar.Destination.HOME) { destination ->
             when (destination) {
                 AppSidebar.Destination.HOME -> showHome()
-                AppSidebar.Destination.CONTROL_ROOM ->
-                    startActivity(Intent(this, ControlRoomActivity::class.java))
+                AppSidebar.Destination.CONTROL_ROOM -> showControlRoom()
                 AppSidebar.Destination.SETTINGS -> showSettings()
             }
         }
@@ -609,13 +636,60 @@ class MainActivity : AppCompatActivity() {
         intent.removeExtra(EXTRA_NAVIGATION)
     }
 
+    private fun showControlRoom() {
+        controlRoomPage.visibility = View.VISIBLE
+        sidebar.select(AppSidebar.Destination.CONTROL_ROOM)
+        lifecycleScope.launch {
+            val host = settingsManager.settingsFlow.first()
+                .serverHost.trim().removePrefix("http://").removePrefix("https://")
+                .substringBefore('/').substringBefore(':')
+            if (host.isBlank()) {
+                controlRoomStatus.text = "Set the laptop address in Settings first."
+                controlRoomStatus.visibility = View.VISIBLE
+                return@launch
+            }
+            if (controlRoomWeb != null && controlRoomLoadedHost == host && !controlRoomFailed) return@launch
+            val web = controlRoomWeb ?: android.webkit.WebView(this@MainActivity).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onPageFinished(view: android.webkit.WebView, url: String) {
+                        if (!controlRoomFailed) controlRoomStatus.visibility = View.GONE
+                    }
+
+                    override fun onReceivedError(
+                        view: android.webkit.WebView,
+                        request: android.webkit.WebResourceRequest,
+                        error: android.webkit.WebResourceError,
+                    ) {
+                        if (request.isForMainFrame) {
+                            controlRoomFailed = true
+                            controlRoomStatus.text =
+                                "Could not reach Control Room. Check the laptop address and connection."
+                            controlRoomStatus.visibility = View.VISIBLE
+                        }
+                    }
+                }
+                controlRoomPage.addView(this, LinearLayout.LayoutParams(-1, 0, 1f))
+                controlRoomWeb = this
+            }
+            controlRoomFailed = false
+            controlRoomStatus.text = "Loading Control Room..."
+            controlRoomStatus.visibility = View.VISIBLE
+            controlRoomLoadedHost = host
+            web.loadUrl("http://$host:8090/")
+        }
+    }
+
     private fun showHome() {
+        controlRoomPage.visibility = View.GONE
         advancedControls.visibility = View.GONE
         sidebar.select(AppSidebar.Destination.HOME)
         homeScroll.post { homeScroll.smoothScrollTo(0, 0) }
     }
 
     private fun showSettings() {
+        controlRoomPage.visibility = View.GONE
         advancedControls.visibility = View.VISIBLE
         sidebar.select(AppSidebar.Destination.SETTINGS)
         homeScroll.post { homeScroll.smoothScrollTo(0, advancedControls.top) }
@@ -623,6 +697,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onBackPressed() {
         if (::sidebar.isInitialized && sidebar.isOpen) sidebar.close()
+        else if (controlRoomPage.visibility == View.VISIBLE) {
+            if (controlRoomWeb?.canGoBack() == true) controlRoomWeb?.goBack() else showHome()
+        }
         else if (advancedControls.visibility == View.VISIBLE) showHome()
         else super.onBackPressed()
     }
@@ -655,6 +732,8 @@ class MainActivity : AppCompatActivity() {
         feedbackSpeech?.shutdown()
         feedbackSpeech = null
         unregisterReceiver(backendScoReceiver)
+        controlRoomWeb?.destroy()
+        controlRoomWeb = null
         cameraManager.shutdown()
         super.onDestroy()
     }

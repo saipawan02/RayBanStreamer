@@ -85,11 +85,10 @@ class AppSidebar(
         setPadding(dp(12), dp(4), dp(20), dp(4))
         setBackgroundColor(color(R.color.primary))
         elevation = dp(3).toFloat()
-        addView(TextView(activity).apply {
-            text = "☰"
-            textSize = 27f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF6DE1CF.toInt())
+        addView(ImageView(activity).apply {
+            setImageResource(R.drawable.ic_nav_menu)
+            imageTintList = ColorStateList.valueOf(0xFF6DE1CF.toInt())
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             contentDescription = "Open navigation menu"
             isClickable = true
             isFocusable = true

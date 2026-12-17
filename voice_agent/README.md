@@ -36,6 +36,18 @@ voice_agent/.venv/bin/pip install -r voice_agent/requirements.txt
 
 Set `LLM_PROVIDER=gemini`, `LLM_PROVIDER=qwen`, or `LLM_PROVIDER=claude` in the ignored `voice_agent/.env` file (or shell). `model_loader.py` selects the provider and its model from these settings. Gemini is the default and requires `GEMINI_API_KEY`; `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `GEMINI_THINKING_LEVEL` to `high`. Qwen uses `QWEN_URL` (default `http://192.168.1.2:8080/v1/chat/completions`), `QWEN_MODEL` (default `qwen`), and optional `QWEN_API_KEY`. Claude uses `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`), `CLAUDE_MODEL` (default `claude-sonnet-4-6`), and `CLAUDE_EFFORT` (default `low`). Set the model ID available to your account. Shell variables override the file; `--llm-provider` and `--model` override the selected provider and model. Set `TONYPI_HOST` and `CAST_SINK_NAME` in the same file. Restart the voice agent after changing provider settings.
 
+MiniCPM-o is also available as `LLM_PROVIDER=minicpm`. Set `MINICPM_URL` to the
+deployed gateway origin, for example `https://192.168.1.2:8006`. The current demo
+certificate is self-signed, so set `MINICPM_INSECURE=1` only on a trusted LAN until
+the gateway has a trusted certificate. `MINICPM_TOKEN` is optional if the gateway
+requires bearer authentication. Install the updated requirements, then launch
+`python main.py --llm-provider minicpm` from `voice_agent/`. The common workflow
+still validates and executes registered skill tools. MiniCPM uses an application
+level JSON bridge because its realtime chat endpoint does not emit native tool calls;
+unknown tools and malformed decisions stop before execution. Local wake detection,
+Whisper transcription, and glasses text-to-speech remain the audio transport for
+all providers. Selecting Gemini, Qwen, or Claude keeps their existing routing paths.
+
 For TonyPi SSH, use an authorized key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. The robot's host key must already be in this laptop's `~/.ssh/known_hosts`; see `skills/tonypi/setup.md`. On **connect TonyPi**, the tool opens SSH, runs `cd ~/wtlite && ./strt.sh` if port 8082 is down, and checks the control service before reporting success. On **disconnect TonyPi**, it sends `stand` and closes its SSH connection. The service started by `strt.sh` may remain running after SSH closes.
 
 Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream. Runtime service logs, Cast helper logs, FFmpeg logs, and the Control Room event history are stored under the repository's ignored `logs/` directory.

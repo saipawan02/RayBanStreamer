@@ -452,6 +452,21 @@ class VoiceAgent:
         self._command_epoch = 0
         self._stop_pending = False
         self._trace_run_id: str | None = None
+        self._warming = False
+        self._warmed_session: str | None = None
+        if feedback and hasattr(router, "warm_up"):
+            threading.Thread(target=self._watch_glasses, daemon=True, name="glasses-watch").start()
+
+    def _watch_glasses(self) -> None:
+        """Warm the model as soon as glasses connect, without waiting for the first command."""
+        while True:
+            try:
+                sessions = get_json(f"{RELAY_URL}/control/sessions").get("sessions", [])
+                if len(sessions) == 1:
+                    self._warm_router(sessions[0])
+            except (URLError, TimeoutError, ValueError):
+                pass
+            time.sleep(3)
 
     def _refresh_session(self) -> None:
         try:
@@ -466,6 +481,26 @@ class VoiceAgent:
             self.recent_turns.clear()
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
+                self._warm_router(current)
+
+    def _warm_router(self, session_id: str) -> None:
+        """Send the full system prompt once per glasses session so the first real command is fast."""
+        warm_up = getattr(self.router, "warm_up", None)
+        if warm_up is None or self._warming or self._warmed_session == session_id:
+            return
+        self._warming = True
+        self._warmed_session = session_id
+
+        def run() -> None:
+            started = time.monotonic()
+            print("Warming up the model for this glasses session...", flush=True)
+            try:
+                warm_up(self.skills)
+                print(f"Model warm in {time.monotonic() - started:.1f}s", flush=True)
+            finally:
+                self._warming = False
+
+        threading.Thread(target=run, daemon=True, name="router-warm-up").start()
 
     def _speak(self, message: str, *, audio: bool = True) -> None:
         print(console_safe(f"AGENT: {message}"), flush=True)

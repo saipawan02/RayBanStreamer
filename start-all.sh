@@ -189,7 +189,7 @@ if ! .venv/bin/python -c 'import cv2, sherpa_onnx, sentencepiece, faster_whisper
 fi
 
 LLM_PROVIDER_VALUE="${LLM_PROVIDER:-$(sed -n 's/^LLM_PROVIDER=//p' .env 2>/dev/null | tail -n 1)}"
-if [ "${LLM_PROVIDER_VALUE,,}" = "qwen" ]; then
+if [ "${LLM_PROVIDER_VALUE,,}" = "qwen" ] || [ "${LLM_PROVIDER_VALUE,,}" = "minicpm" ]; then
     VOICE_AGENT_CONFIGURED=1
 elif [ "${LLM_PROVIDER_VALUE,,}" = "claude" ]; then
     if [ -n "${ANTHROPIC_API_KEY:-${CLAUDE_API_KEY:-}}" ] ||

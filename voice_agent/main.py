@@ -35,7 +35,7 @@ def main() -> int:
         help="Google Cast receiver name (default: DBOD02)",
     )
     parser.add_argument("--model", default=None, help="override the selected provider's model")
-    parser.add_argument("--llm-provider", choices=("gemini", "qwen", "claude"),
+    parser.add_argument("--llm-provider", choices=("gemini", "qwen", "claude", "minicpm"),
                         default=settings.get("LLM_PROVIDER", "gemini").lower())
     parser.add_argument(
         "--thinking-level", choices=("minimal", "low", "medium", "high"),
