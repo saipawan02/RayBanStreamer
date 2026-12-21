@@ -66,14 +66,17 @@ def main() -> int:
             from speech import WakeWhisper
             from agent import _listen_audio
             settings["TRANSCRIPTION_TEST"] = "1"
-            speech = WakeWhisper(settings, record_event)
+            transcriber = (load_model(settings, provider="minicpm")
+                           if args.llm_provider == "minicpm" else None)
+            speech = WakeWhisper(settings, record_event, transcriber=transcriber)
             record_event("transcription_test_status", {"state": "ready"})
             print("Transcription test ready: no commands will execute.", flush=True)
             try:
                 from types import SimpleNamespace
                 test_agent = SimpleNamespace(
                     skills=[], handle_text=lambda text: "Transcription test mode: commands disabled.",
-                    speech_mode="transcription_test", speech_backend="wake_whisper",
+                    speech_mode="transcription_test",
+                    speech_backend="wake_minicpm" if transcriber else "wake_whisper",
                     speech_model=speech.model_name,
                 )
                 with serve_text_commands(test_agent):

@@ -60,10 +60,9 @@ class RelativeSpeechLevel:
 class WakeWhisper:
     """Keep capture responsive while a single worker transcribes activated audio."""
 
-    def __init__(self, settings: dict[str, str], emit):
+    def __init__(self, settings: dict[str, str], emit, *, transcriber=None):
         import sentencepiece as spm
         import sherpa_onnx
-        from faster_whisper import WhisperModel
 
         self.emit = emit
         self.test_mode = settings.get("TRANSCRIPTION_TEST", "0") == "1"
@@ -83,12 +82,17 @@ class WakeWhisper:
         )
         self.keywords = keywords
         self.stream = self.detector.create_stream(keywords)
-        self.model_name = settings.get("WHISPER_MODEL", "base.en")
-        self.model = WhisperModel(
-            self.model_name, device=settings.get("WHISPER_DEVICE", "cpu"),
-            compute_type=settings.get("WHISPER_COMPUTE_TYPE", "int8"),
-            download_root=str(ROOT / "models/whisper"), local_files_only=True,
-        )
+        if transcriber is None:
+            from faster_whisper import WhisperModel
+            self.model_name = settings.get("WHISPER_MODEL", "base.en")
+            self.model = WhisperModel(
+                self.model_name, device=settings.get("WHISPER_DEVICE", "cpu"),
+                compute_type=settings.get("WHISPER_COMPUTE_TYPE", "int8"),
+                download_root=str(ROOT / "models/whisper"), local_files_only=True,
+            )
+        else:
+            self.model_name = getattr(transcriber, "model", "MiniCPM-o-4_5")
+            self.model = transcriber
         self.beam_size = int(settings.get("WHISPER_BEAM_SIZE", "1"))
         if not 1 <= self.beam_size <= 10:
             raise ValueError("WHISPER_BEAM_SIZE must be between 1 and 10")
@@ -202,7 +206,9 @@ class WakeWhisper:
             timing = {"utterance_id": utterance_id, "audio_ms": round(len(audio) / 16),
                       "model": getattr(self, "model_name", "unknown"),
                       "queue_ms": round((started - queued_at) * 1000),
-                      "endpoint_ms": round(endpoint_s * 1000), "beam_size": self.beam_size}
+                      "endpoint_ms": round(endpoint_s * 1000)}
+            if getattr(self, "model_name", None) != "MiniCPM-o-4_5":
+                timing["beam_size"] = self.beam_size
             try:
                 if generation != self.generation:
                     continue
@@ -215,8 +221,13 @@ class WakeWhisper:
                 if not spans:
                     self.emit("transcription_timing", {**timing, "outcome": "no_speech"})
                     continue
-                chunks, _ = collect_chunks(audio, spans)
-                filtered = np.concatenate(chunks)
+                if getattr(self, "model_name", None) == "MiniCPM-o-4_5":
+                    # Keep the utterance envelope; MiniCPM's audio encoder needs its
+                    # leading/trailing context even after VAD confirms speech.
+                    filtered = audio
+                else:
+                    chunks, _ = collect_chunks(audio, spans)
+                    filtered = np.concatenate(chunks)
                 timing["speech_ms"] = round(len(filtered) / 16)
                 decode_started = time.monotonic()
                 self.emit("transcription_started", timing)

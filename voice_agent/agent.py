@@ -27,7 +27,7 @@ from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResu
 
 ROOT = Path(__file__).resolve().parents[1]
 RTSP_URL = "rtsp://localhost:8554/glasses"
-RELAY_URL = "http://localhost:8001"
+RELAY_URL = "http://127.0.0.1:8001"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 EVENT_LOG_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
@@ -600,19 +600,28 @@ class VoiceAgent:
                 self._trace_run_id = data["run_id"]
             record_event(kind, trace_value({**data, "run_id": data.get("run_id", self._trace_run_id)}))
 
-        return self.flow.run(
-            cancel=cancel, frame=frame, emit=emit,
-            completion_required=lambda: any(
-                getattr(skill, "needs_visual_completion", False) for skill in self.skills
-            ),
-            decide=lambda view, history, timeout: self.router.route(
+        def decide(view, history, timeout):
+            decision = self.router.route(
                 command_text, self.skills, connected=self._connected_device(), frame=view,
                 history=history, timeout=timeout,
                 recent_view=(self.recent_view if self.recent_view is not None
                              and time.monotonic() - self.recent_view_at < RECENT_VIEW_SECONDS else None),
                 glasses_available=from_glasses and self.session_id is not None,
                 recent_turns=recent_turns,
+            )
+            if decision and decision.get("answer") and not decision.get("calls"):
+                for skill in self.skills:
+                    check = getattr(skill, "supports_reply", None)
+                    if check and not check(decision["answer"]):
+                        return {"unverified_action": True}
+            return decision
+
+        return self.flow.run(
+            cancel=cancel, frame=frame, emit=emit,
+            completion_required=lambda: any(
+                getattr(skill, "needs_visual_completion", False) for skill in self.skills
             ),
+            decide=decide,
             execute=lambda decision, view: self._apply_decision(
                 decision, view, command_text, cancel, from_glasses=from_glasses,
                 identified_target=identified_target,
@@ -870,17 +879,30 @@ class VoiceAgent:
 
 
 def listen_rtsp(agent: VoiceAgent) -> None:
+    settings = load_local_env()
+    voice_input = settings.get("VOICE_INPUT", "audio").strip().lower()
+    if voice_input not in {"audio", "meta_dat"}:
+        raise ValueError("VOICE_INPUT must be audio or meta_dat")
+    if voice_input == "meta_dat":
+        # The phone has already recognized and wake-gated these utterances. Running
+        # a second recognizer on the media stream could execute the same command twice.
+        agent.speech_backend = "meta_dat"
+        agent.speech_model = "Meta DAT"
+        print("Speech: Meta DAT phone transcripts; media audio remains available.", flush=True)
+        threading.Event().wait()
+        return
     from speech import WakeWhisper
     try:
-        speech = WakeWhisper(load_local_env(), record_event)
+        transcriber = agent.router if hasattr(agent.router, "transcribe") else None
+        speech = WakeWhisper(settings, record_event, transcriber=transcriber)
     except Exception as error:
         raise RuntimeError(
-            "Local speech models could not load. Download the keyword and Whisper models "
+            "Speech input could not load. Check the wake model and selected transcriber "
             "as described in voice_agent/README.md. "
             f"Cause: {type(error).__name__}"
         ) from error
-    print(f"Speech: local keyword spotting + Whisper {speech.model_name}", flush=True)
-    agent.speech_backend = "wake_whisper"
+    print(f"Speech: local keyword spotting + {speech.model_name}", flush=True)
+    agent.speech_backend = "wake_minicpm" if transcriber else "wake_whisper"
     agent.speech_model = speech.model_name
     try:
         _listen_audio(agent, speech=speech)

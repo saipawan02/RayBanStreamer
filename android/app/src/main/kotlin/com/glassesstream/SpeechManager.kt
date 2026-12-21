@@ -1,5 +1,6 @@
 package com.glassesstream
 
+import android.util.Log
 import com.glassesstream.util.Clocks
 import com.glassesstream.util.SystemClocks
 import com.meta.wearable.dat.core.Wearables
@@ -21,7 +22,21 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.min
+
+internal class SpeechRenewal(private val clocks: Clocks) {
+    private var lastPartial: Long? = null
+
+    fun onTranscript(isFinal: Boolean) {
+        lastPartial = if (isFinal) null else clocks.elapsedRealtimeNanos()
+    }
+
+    fun awaitingFinal(): Boolean {
+        val partial = lastPartial ?: return false
+        return clocks.elapsedRealtimeNanos() - partial < 4_000_000_000L
+    }
+}
 
 class SpeechManager(
     private val scope: CoroutineScope,
@@ -43,9 +58,13 @@ class SpeechManager(
         sessionJob = scope.launch {
             var failures = 0
             while (isActive) {
-                if (Wearables.checkPermissionStatus(Permission.MICROPHONE)
-                        .getOrDefault(PermissionStatus.Denied) != PermissionStatus.Granted
-                ) {
+                val permission = Wearables.checkPermissionStatus(Permission.MICROPHONE).getOrNull()
+                if (permission == null) {
+                    onStatus("Waiting for glasses to reconnect...")
+                    delay(retryDelay(++failures))
+                    continue
+                }
+                if (permission != PermissionStatus.Granted) {
                     onStatus("Allow glasses microphone access in Meta AI, then tap Start listening.")
                     return@launch
                 }
@@ -55,12 +74,13 @@ class SpeechManager(
                     delay(retryDelay(++failures))
                     continue
                 }
-                failures = 0
+                var reachedStarted = false
                 coroutineScope {
                     val worker = launch {
                         session.state.collectLatest { state ->
                             when (state) {
                                 DeviceSessionState.STARTED -> {
+                                    reachedStarted = true
                                     onSessionReady()
                                     listen(session)
                                 }
@@ -74,8 +94,10 @@ class SpeechManager(
                     session.state.first { it == DeviceSessionState.STOPPED }
                     worker.cancelAndJoin()
                 }
-                onStatus("Glasses session ended. Reconnecting...")
-                delay(1_000)
+                failures = if (reachedStarted) 0 else failures + 1
+                onStatus(if (reachedStarted) "Glasses session ended. Reconnecting..."
+                         else "Can't start glasses. Check they're on and unfolded. Retrying...")
+                delay(retryDelay(failures))
             }
         }
     }
@@ -93,7 +115,7 @@ class SpeechManager(
         while (currentCoroutineContext().isActive && session.state.value == DeviceSessionState.STARTED) {
             val ran = listenOnce(session)
             failures = if (ran) 0 else failures + 1
-            delay(retryDelay(failures))
+            delay(if (ran) 300L else retryDelay(failures))
         }
     }
 
@@ -104,9 +126,11 @@ class SpeechManager(
             coroutineScope {
                 var previousCommand = VoiceCommand.UNKNOWN
                 var previousAt = 0L
+                val renewal = SpeechRenewal(clocks)
                 val transcriptions = launch(start = CoroutineStart.UNDISPATCHED) {
                     speech.transcriptions.collect { result ->
                         if (result == null) return@collect
+                        renewal.onTranscript(result.isFinal)
                         onTranscription(result.text, result.isFinal)
                         if (!result.isFinal) return@collect
                         val command = classifier.classify(result.text)
@@ -119,20 +143,29 @@ class SpeechManager(
                     }
                 }
                 val errors = launch(start = CoroutineStart.UNDISPATCHED) {
-                    speech.errors.collect { onStatus("Glasses speech interrupted") }
+                    speech.errors.collect { error ->
+                        if (error == null) return@collect
+                        Log.e("SpeechManager", "Speech error: $error")
+                        onStatus("Glasses speech interrupted")
+                    }
                 }
                 val stateJob = launch(start = CoroutineStart.UNDISPATCHED) {
                     var hasStarted = false
                     speech.state.collect { state ->
+                        Log.i("SpeechManager", "Speech state: $state")
                         when (state) {
-                            SpeechState.STARTED -> hasStarted = true
+                            SpeechState.STARTED -> {
+                                hasStarted = true
+                                onStatus("Listening on glasses. Say Hey Glasses, then a command.")
+                            }
                             SpeechState.STOPPED -> {
                                 if (hasStarted && session.state.value == DeviceSessionState.STARTED && isActive) {
                                     hasStarted = false
                                     onStatus("Speech session completed. Resuming listening...")
                                     delay(300)
                                     if (session.state.value == DeviceSessionState.STARTED && isActive) {
-                                        speech.start().onFailure { _, _ ->
+                                        speech.start().onFailure { error, _ ->
+                                            Log.e("SpeechManager", "Speech resume failed: $error")
                                             onStatus("Could not resume glasses speech")
                                         }
                                     }
@@ -149,17 +182,10 @@ class SpeechManager(
                         if (session.state.value == DeviceSessionState.STARTED &&
                             speech.state.value == SpeechState.STOPPED
                         ) {
-                            speech.start().onFailure { _, _ -> onStatus("Could not resume glasses speech") }
-                        }
-                    }
-                }
-                val refreshJob = launch {
-                    while (isActive) {
-                        delay(50_000)
-                        if (session.state.value == DeviceSessionState.STARTED &&
-                            speech.state.value == SpeechState.STARTED
-                        ) {
-                            speech.stop()
+                            speech.start().onFailure { error, _ ->
+                                Log.e("SpeechManager", "Speech watchdog restart failed: $error")
+                                onStatus("Could not resume glasses speech")
+                            }
                         }
                     }
                 }
@@ -168,20 +194,39 @@ class SpeechManager(
                         .onSuccess {
                             started = true
                             onStatus("Listening on glasses. Say Hey Glasses, then a command.")
-                            transcriptions.join()
+                            // DAT 1.1 can complete recognition after a minute while
+                            // still reporting STARTED. Renew only speech, not the camera.
+                            delay(50_000)
+                            while (renewal.awaitingFinal()) {
+                                delay(250)
+                            }
+                            Log.i("SpeechManager", "Renewing glasses speech")
                         }
-                        .onFailure { _, _ -> onStatus("Couldn't start glasses speech") }
+                        .onFailure { error, _ ->
+                            Log.e("SpeechManager", "Speech start failed: $error")
+                            onStatus("Couldn't start glasses speech")
+                        }
                 } finally {
                     transcriptions.cancel()
                     errors.cancel()
                     stateJob.cancel()
-                    refreshJob.cancel()
                     watchdog.cancel()
                     speech.stop()
-                    session.removeSpeech()
+                    try {
+                        if (isActive && started) {
+                            withTimeoutOrNull(1_500) {
+                                speech.state.first { it == SpeechState.STOPPED }
+                            }
+                        }
+                    } finally {
+                        session.removeSpeech()
+                    }
                 }
             }
-        }.onFailure { _, _ -> onStatus("Couldn't attach glasses speech") }
+        }.onFailure { error, _ ->
+            Log.e("SpeechManager", "Speech attach failed: $error")
+            onStatus("Couldn't attach glasses speech")
+        }
         return started
     }
 }

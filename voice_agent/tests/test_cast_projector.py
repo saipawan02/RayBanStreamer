@@ -54,11 +54,11 @@ class ProjectorTests(unittest.TestCase):
             )
 
     def test_robot_connect_after_projector_selection(self):
-        self.select_tool("connect_tonypi", {})
+        self.select_tool("tonypi_call_tool", {"tool_name": "balance_status", "arguments": {}})
         self.agent.skill = self.projector
         with patch.object(self.projector.tools, "cast_projector_status", return_value="inactive"):
             self.assertEqual(self.agent.handle_transcript("Hey Glasses, connect Tony Pie"),
-                             "Connected to TonyPi.")
+                             "TonyPi is balancing (dry run).")
 
     def test_composite_cast_command_goes_through_graph(self):
         robot = TonyPiSkill("192.0.2.30", dry_run=True)
@@ -67,18 +67,17 @@ class ProjectorTests(unittest.TestCase):
         router.route.side_effect = [
             {"name": "start_cast_projector", "arguments": {"source": "TonyPi camera"},
              "id": "cast-1", "history": []},
-            {"name": "robot_action", "arguments": {"action": "turn_left"},
+            {"name": "tonypi_call_tool", "arguments": {"tool_name": "balanced_move", "arguments": {"direction": "turn_left"}},
              "id": "turn-1", "history": []},
             {"answer": "Simulated cast and turn complete."},
         ]
         agent = agent_module.VoiceAgent(router, [robot, projector], feedback=False)
         robot.start()
-        robot.tools.pulse_seconds = 0
         with patch("skills.cast_projector.tools.subprocess.Popen") as launched, \
-             patch.object(robot.tools, "_send_action") as motion:
+             patch.object(robot.tools, "call", wraps=robot.tools.call) as motion:
             reply = agent.handle_transcript("Hey Glasses, cast TonyPi camera and turn TonyPi left")
         self.assertEqual(reply, "Simulated cast and turn complete.")
-        self.assertEqual([call.args[0] for call in motion.call_args_list], ["turn_left", "stand"])
+        self.assertEqual([call.args[0] for call in motion.call_args_list], ["balanced_move"])
         launched.assert_not_called()
         history = router.route.call_args_list[1].kwargs["history"]
         self.assertIn("http://192.0.2.30:8081/stream", history[-1]["result"][0]["text"])

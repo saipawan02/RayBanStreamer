@@ -44,19 +44,25 @@ requires bearer authentication. Install the updated requirements, then launch
 `python main.py --llm-provider minicpm` from `voice_agent/`. The common workflow
 still validates and executes registered skill tools. MiniCPM uses an application
 level JSON bridge because its realtime chat endpoint does not emit native tool calls;
-unknown tools and malformed decisions stop before execution. Local wake detection,
-Whisper transcription, and glasses text-to-speech remain the audio transport for
-all providers. Selecting Gemini, Qwen, or Claude keeps their existing routing paths.
+unknown tools and malformed decisions stop before execution. Local wake detection
+still gates commands. With MiniCPM selected, captured commands are transcribed by
+MiniCPM using the gateway's audio chat API; the other providers retain local Whisper.
+Glasses replies still use the Android app's existing text-to-speech. Selecting Gemini,
+Qwen, or Claude keeps their existing routing paths.
 
-For TonyPi SSH, use an authorized key or set `TONYPI_SSH_PASSWORD` in the ignored `voice_agent/.env` file. The robot's host key must already be in this laptop's `~/.ssh/known_hosts`; see `skills/tonypi/setup.md`. On **connect TonyPi**, the tool opens SSH, runs `cd ~/wtlite && ./strt.sh` if port 8082 is down, and checks the control service before reporting success. On **disconnect TonyPi**, it sends `stand` and closes its SSH connection. The service started by `strt.sh` may remain running after SSH closes.
+Set `TONYPI_HOST=192.168.1.7` or override the service origin with `TONYPI_URL`.
+The voice skill reads /skills.md and discovers the balance tools at /mcp on port 8085.
+Keep the balance service as the sole servo controller. The standalone MCP bridge
+is separate from the voice skill. The direct camera stream uses port 8081.
 
 Start the glasses backend with `./start-all.sh`, set the phone's Server Host to this laptop's current Wi-Fi IP, tap **Voice → Listen**, and start a voice or camera stream. Runtime service logs, Cast helper logs, FFmpeg logs, and the Control Room event history are stored under the repository's ignored `logs/` directory.
 
 ```bash
-voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.9
+voice_agent/.venv/bin/python voice_agent/main.py --robot-host 192.168.1.7
 ```
+Say “Hey Glasses, TonyPi status” or “Hey Glasses, TonyPi wave”.
+Use “Hey Glasses, stop” to request a stop after the current step cycle.
 
-Say **“Hey Glasses, wave”** or **“Hey Glasses, turn left.”** Gemini selects the action using the current camera frame when no robot is connected, and the TonyPi tool connects automatically. Once connected, actions reuse that connection. You can still say **“Hey Glasses, connect TonyPi”** explicitly. Say **“Hey Glasses, stop”** to issue `stand`, or **“Hey Glasses, disconnect TonyPi”** to close the connection. After disconnect, the next unnamed action needs a current camera frame again.
 
 To project the built-in slide, say **“Hey Glasses, project sample”** or **“Hey Glasses, show welcome slide.”** Say **“Hey Glasses, cast TonyPi stream”** to cast TonyPi’s camera feed, or provide a local PDF/file path or HTTP(S) page/stream URL as the Cast skill’s `source`. Say **“Hey Glasses, stop projector”** to end the cast. The projector skill starts `project_tools/cast-projector.ps1` in a dedicated Chrome process and uses the discovered receiver name `DBOD02` by default. Override it with `--projector-sink-name NAME` or `CAST_SINK_NAME=NAME`. RTSP must be converted to a browser-compatible HTTP/HLS/MJPEG stream first.
 
@@ -67,70 +73,6 @@ powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -Sam
 powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -Url http://192.168.1.9:8081/stream
 powershell -ExecutionPolicy Bypass -File .\project_tools\cast-projector.ps1 -FilePath .\slides\demo.pdf
 ```
-
-## TonyPi head, arm, and gripper controls
-
-The agent launches the repository's `tonypi_mcp.py` locally on the first upper-body
-request. It uses the agent's virtual environment and the same `TONYPI_HOST` as
-the camera and body controls. For the combined `hand_head_server.py` service, set
-`TONYPI_HH_PORT=8084` and `TONYPI_HEAD_PORT=8084`. To use the separate
-`head_server.py`, set `TONYPI_HEAD_PORT=8083` while keeping the gripper port
-on the combined service. Head status comes from the selected head endpoint.
-The combined endpoint also reports hand status.
-
-`tonypi_set_head` sends absolute pan and tilt values between 1000 and 2000.
-The agent selects both values for directional head requests; neutral is 1500
-on each axis. Restart the agent after changing the head endpoint port.
-
-After connecting to TonyPi, try **“Hey Glasses, turn TonyPi's head left, then cast its camera.”**
-The voice tools offer small directional head steps, head centering, and opening or
-closing one gripper. Try “Hey Glasses, move both TonyPi arms forward” to use the
-calibrated shoulder targets. Say “Hey Glasses, move the right arm out to the side”
-to move one arm. The MCP server also accepts an explicitly named joint and pulse.
-The priority stop sends `stand` to the body. An upper-body command already accepted
-by the robot's service may still finish.
-
-Set `TONYPI_MCP_ENABLED=0` to hide these tools. With `--dry-run` the agent simulates
-their results without starting the MCP subprocess. The root `mcp.json` is a separate
-editor configuration with its own address.
-
-## Look around with TonyPi
-
-For "TonyPi, look around," the agent calls `tonypi_scan_surroundings`. It moves
-TonyPi's head through left, right, up, down, and center absolute positions and
-returns a fresh camera frame from each. The agent describes the labeled views;
-the head scan cannot see behind the robot.
-
-## Approach a visual target
-
-For an object such as a chair or red ball, Gemini first reads a fresh TonyPi
-camera frame with `capture_tonipy_stream`. It can then choose one short
-`tonypi_visual_step` to turn or step forward. Each step returns another camera
-frame, which Gemini inspects before choosing a further movement. There is no
-fixed action count; the workflow runs within a time budget and stops if the camera
-cannot return a new frame. After moving, Gemini must call `tonypi_finish_approach`
-before reporting arrival. The tool accepts a `very_close` target only when its
-reported bounds fill much of the lower camera view; `blocked`, `lost`, and
-`uncertain` stop without an arrival claim. This is a visual approach, not a measured claim that TonyPi reached
-an exact gap. **"Hey Glasses, stop"** cancels the workflow.
-
-For color and shape measurements, `tonypi_find_target` supports round and
-rectangular silhouettes in red, orange, yellow, green, or blue. Finding a target
-only reads TonyPi's camera.
-
-To register recognizable targets for color and shape measurements, set
-`TONYPI_TARGETS` in `voice_agent/.env` and restart the agent:
-
-```dotenv
-TONYPI_TARGETS={"red ball":{"color":"red","shape":"round"},"blue marker":{"color":"blue","shape":"rectangular"}}
-```
-
-For an optional exact gap with the older contour controller, center TonyPi's
-head, place the object at the desired stopping distance, and use
-`tonypi_calibrate_target` to measure its width. A persistent width can be set as
-`stop_width_px` (24-160) in the profile. The visual step flow above does not
-require this calibration. It relies on the model's interpretation of images, so
-keep the path clear and stop if the object's position or the route is uncertain.
 
 ## Add a skill
 
@@ -220,6 +162,13 @@ skill's configured host. New providers need no projector-specific URL mapping.
 
 ## Phone transcript or audio input
 
+Set `VOICE_INPUT=meta_dat` in `voice_agent/.env` when the phone uses Meta DAT
+transcripts. This keeps phone transcripts as the single command source, including
+while voice audio is uploading, and avoids a second acoustic wake gate or duplicate
+execution on the laptop. Media recording remains available. Restart the agent
+after changing this setting. `VOICE_INPUT=audio` (the compatibility default) uses
+laptop keyword spotting and the selected audio transcriber instead.
+
 In the Android Stream tab, choose **Camera + transcript (Meta speech)** (the default)
 or **Camera + voice audio (laptop Whisper)** before starting streaming. The selection
 is saved on the phone. Stop streaming before changing it.
@@ -236,9 +185,10 @@ Partial and unactivated transcripts remain visible on the phone. The agent logs 
 Duplicate IDs are ignored; stale queued commands are discarded. Stop requests
 bypass the normal command queue. Normal requests still use Gemini for tool selection.
 
-Audio mode sends camera audio for laptop keyword spotting and Whisper transcription.
-Transcript mode disables camera PCM upload so the two recognizers do not dispatch
-the same utterance. Keep the full agent and Control Room running in either mode.
+Audio input sends camera audio for laptop keyword spotting and transcription.
+With `VOICE_INPUT=meta_dat`, phone transcripts remain the command source even if
+media audio upload is enabled; the laptop does not run a second recognizer.
+Keep the full agent and Control Room running in either mode.
 
 ## RoSPug configuration
 
@@ -267,14 +217,4 @@ voice_agent/.venv/bin/python voice_agent/main.py --dry-run --no-feedback \
   --text 'Hey Glasses, wave'
 ```
 
-The dry run still calls Gemini, but prints robot actions instead of sending them. The action tool accepts only `forward`, `backward`, `turn_left`, `turn_right`, `stand`, and `wave`. Movement requests send a matching action from `skills/tonypi/watchtowerlite.html`, wait 0.8 seconds, then send `stand`. The TonyPi page documents action URLs but not a physical-completion acknowledgement, so an HTTP success confirms service acceptance only. Keep the robot in a clear space for live movement tests.
-
-`--image` supplies a local JPEG in place of a live camera frame. This still calls Gemini, while `--dry-run` suppresses robot HTTP actions.
-
-To test the shared graph with two skills, run the equivalent of:
-
-```bash
-voice_agent/.venv/bin/python voice_agent/main.py --dry-run --no-feedback \
-  --text 'Hey Glasses, connect Tony Pie' \
-  --text 'Hey Glasses, check Tony Pi connection status and whether the projector is casting'
-```
+Dry runs still use the selected model but simulate TonyPi calls without contacting the robot.

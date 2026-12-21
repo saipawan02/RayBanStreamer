@@ -123,6 +123,8 @@ class RoSPugTools:
             before = self.status(cancel)
             if isinstance(before, ToolFailure):
                 return ToolFailure(f"RoSPug status failed before {name}: {before}")
+            if cancel.is_set():
+                return ToolFailure("Workflow stopped.")
         try:
             result = asyncio.run(self._call(name, arguments))
         except Exception as error:

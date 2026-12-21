@@ -47,7 +47,7 @@ class RoSPugSkillTest(unittest.TestCase):
                 io.BytesIO(b"# RoSPug\nUse tools"),
                 io.BytesIO(b"# RoSPug\nUse tools"),
             ]
-            self.assertIn('"ok":true', self.skill.execute("rospug_health", {}))
+            self.assertIn('"ok":true', self.skill.tools.health())
             self.assertIn("Use tools", self.skill.execute("rospug_read_skill", {}))
             self.assertIn("Use tools", self.skill.execute("rospug_capabilities", {}))
             self.assertIn("Use tools", self.skill.execute("rospug_help", {"question": "what can it do?"}))
@@ -141,12 +141,12 @@ class RoSPugSkillTest(unittest.TestCase):
         tonypi = TonyPiSkill("192.0.2.9", dry_run=True)
         agent = VoiceAgent(object(), [tonypi, self.skill], feedback=False)
         self.assertNotIn("robot_status", agent.tools)
-        self.assertIn("tonypi_status", agent.tools)
-        self.assertIn("rospug_status", agent.tools)
+        self.assertNotIn("balance_status", agent.tools)
+        self.assertNotIn("rospug_status", agent.tools)
         with patch.object(self.skill.tools, "status", return_value="RoSPug is docked") as status, \
-                patch.object(tonypi.tools, "robot_status") as wrong_robot:
+                patch.object(tonypi.tools, "call") as wrong_robot:
             result, frame = agent._apply_decision(
-                {"name": "rospug_status", "arguments": {}}, None,
+                {"name": "rospug_call_tool", "arguments": {"tool_name": "robot_status", "arguments": {}}}, None,
                 "is rospug connected", Event(), from_glasses=False,
             )
         self.assertEqual((result, frame), ("RoSPug is docked", None))

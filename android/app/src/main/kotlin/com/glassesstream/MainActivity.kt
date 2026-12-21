@@ -359,10 +359,10 @@ class MainActivity : AppCompatActivity() {
                     if (!isFinal && activated != null && wakePhotoJob == null) {
                         wakePhotoJob = lifecycleScope.async { captureWakeFrame() }
                     }
-                    // Local speech never stops. Stream commands are handled on the phone (onCommand below).
-                    // Transcripts go to the laptop whenever no voice stream is uploading audio;
-                    // while one is, the laptop transcribes that audio itself, so skip the duplicate.
-                    if (isFinal && activated != null && cameraManager.isVoiceUploading) {
+                    // Transcript mode keeps DAT as the command source even during media upload.
+                    // Audio mode leaves command transcription to the laptop.
+                    if (isFinal && activated != null && cameraManager.isVoiceUploading &&
+                        !transcriptMode) {
                         wakePhotoJob?.cancel()
                         wakePhotoJob = null
                     } else if (isFinal && activated != null &&
@@ -431,7 +431,7 @@ class MainActivity : AppCompatActivity() {
                         val microphoneStatus =
                             Wearables.checkPermissionStatus(Permission.MICROPHONE).getOrNull()
                         if (microphoneStatus == null) {
-                            voiceStatus.text = "Reconnect your glasses, then try again."
+                            requestListening()
                             return@launch
                         }
                         val microphoneGranted = microphoneStatus == PermissionStatus.Granted ||
@@ -704,14 +704,11 @@ class MainActivity : AppCompatActivity() {
         else super.onBackPressed()
     }
 
-    override fun onStart() {
-        super.onStart()
+    override fun onResume() {
+        super.onResume()
+        // onStart runs before the lifecycle reaches STARTED on this phone.
+        // Resume only after the lifecycle gate in startListeningIfRequested can pass.
         startListeningIfRequested()
-    }
-
-    override fun onStop() {
-        speechManager.stop()
-        super.onStop()
     }
 
     override fun onDestroy() {

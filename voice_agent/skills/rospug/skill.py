@@ -22,14 +22,6 @@ TOOL_SCHEMAS = [
                     "'what can the robot dog do', or 'what commands does RoSPug support'. "
                     "It returns the robot's published skill instructions without moving it.",
      "parameters": {"type": "object", "properties": {}}},
-    {"type": "function", "name": "rospug_status",
-     "description": "Check whether RoSPug is reachable and read its live robot status through MCP. "
-                    "Use for any RoSPug question, including questions about what it can do, "
-                    "as well as connection or state questions, and before and after actions.",
-     "parameters": {"type": "object", "properties": {}}},
-    {"type": "function", "name": "rospug_health",
-     "description": "Check RoSPug's HTTP health endpoint.",
-     "parameters": {"type": "object", "properties": {}}},
     {"type": "function", "name": "rospug_read_skill",
      "description": "Read the RoSPug robot's own instructions from /skill.md.",
      "parameters": {"type": "object", "properties": {}}},
@@ -37,7 +29,8 @@ TOOL_SCHEMAS = [
      "description": "Discover RoSPug MCP tools, descriptions and input schemas before an action.",
      "parameters": {"type": "object", "properties": {}}},
     {"type": "function", "name": "rospug_call_tool",
-     "description": "Call one RoSPug MCP tool using its exact schema. The adapter discovers the live schema automatically if needed.",
+     "description": "Call one RoSPug tool. Discovery and pre/post action status are automatic. "
+                    "Use robot_status with empty arguments only for explicit state questions.",
      "parameters": {"type": "object", "properties": {
          "tool_name": {"type": "string"},
          "arguments": {"type": "object", "description": "Arguments required by the MCP tool."},
@@ -79,11 +72,9 @@ class RoSPugSkill:
             if not isinstance(remote, ToolFailure):
                 self._instructions_cache = remote
         return (
-            "For RoSPug connection and status questions, use `rospug_status`. "
-            "It calls RoSPug's own MCP `robot_status` tool. For RoSPug actions, "
-            "use `rospug_call_tool` (which discovers live MCP schemas if needed); never use TonyPi tools "
-            "for a RoSPug request. Read the robot's live /skill.md instructions; "
-            "call robot_status before and after actions.\n\n"
+            "Use rospug_call_tool for RoSPug. For explicit status questions only, "
+            "set tool_name to robot_status and arguments to {}. The wrapper already "
+            "performs the guide's pre/post status checks for actions. Do not repeat them.\n\n"
             + (self._instructions_cache or
                "RoSPug instructions are temporarily unavailable. Use rospug_read_skill "
                "before planning a new action.")
@@ -122,15 +113,13 @@ class RoSPugSkill:
                 return self.tools.read_skill()
         if name == "rospug_call_tool" and set(arguments) == {"tool_name", "arguments"}:
             tool_name, payload = arguments["tool_name"], arguments["arguments"]
+            if tool_name == "robot_status" and payload == {}:
+                return self.tools.status(cancel)
             if isinstance(tool_name, str) and isinstance(payload, dict):
                 return self.tools.call_tool(tool_name, payload, cancel)
         elif not arguments:
             if name == "rospug_capabilities":
                 return self.tools.read_skill()
-            if name == "rospug_status":
-                return self.tools.status(cancel)
-            if name == "rospug_health":
-                return self.tools.health()
             if name == "rospug_read_skill":
                 return self.tools.read_skill()
             if name == "rospug_list_tools":

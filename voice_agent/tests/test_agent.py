@@ -14,10 +14,25 @@ import agent as module
 from skills.registry import load_skills
 from skills.rospug.skill import RoSPugSkill
 from skills.tonypi.skill import TonyPiSkill
-from skills.tonypi.target_approach import ObservationError
-from skills.tonypi.upper_body import TonyPiUpperBody
 from text_input import serve_text_commands
 from workflow import ToolFailure, ToolFramesResult, ToolImageResult
+
+
+class SpeechInputTests(unittest.TestCase):
+    def test_phone_transcript_input_does_not_start_a_second_recognizer(self):
+        agent = SimpleNamespace()
+        with patch.object(module, "load_local_env", return_value={"VOICE_INPUT": "meta_dat"}), \
+                patch.object(module.threading, "Event") as event, \
+                patch("speech.WakeWhisper") as recognizer:
+            module.listen_rtsp(agent)
+        self.assertEqual(agent.speech_backend, "meta_dat")
+        event.return_value.wait.assert_called_once_with()
+        recognizer.assert_not_called()
+
+    def test_unknown_voice_input_fails_before_starting_capture(self):
+        with patch.object(module, "load_local_env", return_value={"VOICE_INPUT": "typo"}), \
+                self.assertRaisesRegex(ValueError, "VOICE_INPUT"):
+            module.listen_rtsp(SimpleNamespace())
 
 
 class FakeRouter:
@@ -32,16 +47,13 @@ class FakeRouter:
         self.calls.append((command, connected, frame))
         if history:
             if command == "wave" and history[-1].get("name") == "identify_device":
-                return {"name": "robot_action", "arguments": {"action": "wave"},
+                return {"name": "tonypi_call_tool", "arguments": {"tool_name": "do_action", "arguments": {"name": "wave"}},
                         "id": "wave-1", "history": history}
             return None
         tools = {
-            "connect TonyPi": ("connect_tonypi", {}),
-            "disconnect TonyPi": ("disconnect_tonypi", {}),
-            "robot status": ("tonypi_status", {}),
-            "TonyPi status": ("tonypi_status", {}),
-            "stand": ("robot_action", {"action": "stand"}),
-            "TonyPi stand": ("robot_action", {"action": "stand"}),
+            "connect TonyPi": ("tonypi_call_tool", {"tool_name": "balance_status", "arguments": {}}),
+            "robot status": ("tonypi_call_tool", {"tool_name": "balance_status", "arguments": {}}),
+            "TonyPi status": ("tonypi_call_tool", {"tool_name": "balance_status", "arguments": {}}),
         }
         if command in tools:
             name, arguments = tools[command]
@@ -55,7 +67,7 @@ class FakeRouter:
                 return {"name": "identify_device",
                         "arguments": {"target": self.target, "answer": "That is TonyPi."},
                         "id": "identify-1", "history": []}
-            return {"name": "robot_action", "arguments": {"action": "wave"},
+            return {"name": "tonypi_call_tool", "arguments": {"tool_name": "do_action", "arguments": {"name": "wave"}},
                     "id": "wave-1", "history": []}
         return {
             "name": "identify_device",
@@ -82,35 +94,22 @@ class AgentTests(unittest.TestCase):
 
     def test_question_identifies_connects_and_retains_connection(self):
         self.assertIsNone(self.agent.handle_transcript("what is this"))
-        self.assertIn("Connected to TonyPi", self.agent.handle_command(
+        self.assertIn("TonyPi is balancing", self.agent.handle_command(
             "what is this", epoch=self.agent.command_epoch, frame=b"jpeg frame"))
         self.assertTrue(self.skill.connected)
         self.assertEqual(self.captures, [])
         with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
             self.assertEqual(self.agent.handle_command(
                 "wave", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
-                "TonyPi is waving.")
+                "TonyPi would wave.")
         self.assertTrue(self.skill.connected)
         self.assertEqual(self.captures, [])
         self.assertEqual(self.router.calls[-1], ("wave", "tonypi", b"jpeg frame"))
 
-    def test_wave_connects_when_no_robot_is_connected(self):
-        with patch.object(self.skill.tools, "connect_tonypi", wraps=self.skill.tools.connect_tonypi) as connect, \
-             patch.object(self.skill.tools, "_send_action") as send:
-            self.assertEqual(self.agent.handle_command(
-                "wave", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
-                "TonyPi is waving.")
-            self.assertEqual(self.agent.handle_command(
-                "TonyPi stand", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
-                "TonyPi is standing still.")
-        connect.assert_called_once_with()
-        self.assertEqual([call.args[0] for call in send.call_args_list], ["wave", "stand"])
-        self.assertEqual(self.router.calls[0], ("wave", None, b"jpeg frame"))
-
     def test_unclear_image_never_connects_or_moves(self):
         self.router.target = "none"
-        with patch.object(self.skill.tools, "connect_tonypi") as connect, \
-             patch.object(self.skill.tools, "_send_action") as send:
+        with patch.object(self.skill, "start") as connect, \
+             patch.object(self.skill.tools, "call") as send:
             self.assertIn("not sure which robot", self.agent.handle_command(
                 "wave", epoch=self.agent.command_epoch, frame=b"unclear frame"))
             connect.assert_not_called()
@@ -123,23 +122,9 @@ class AgentTests(unittest.TestCase):
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
         self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
 
-    def test_disconnect_forgets_robot_and_next_action_needs_camera(self):
-        self.agent.handle_transcript("Hey Glasses, connect TonyPi")
-        self.assertEqual(
-            self.agent.handle_transcript("Hey Glasses, disconnect TonyPi"),
-            "Disconnected from TonyPi.",
-        )
-        self.agent.frame_capture = lambda session: (_ for _ in ()).throw(RuntimeError("no frame"))
-        self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
-
     def test_invalid_action_is_rejected_before_connection(self):
-        self.router.route = lambda *args, **kwargs: {
-            "name": "robot_action", "arguments": {"action": "fly"}, "id": "bad-1",
-        }
-        with patch.object(self.skill.tools, "connect_tonypi") as connect:
-            self.assertIn("action is unavailable", self.agent.handle_transcript(
-                "Hey Glasses, TonyPi fly"))
-            connect.assert_not_called()
+        self.assertIsInstance(self.skill.execute("balanced_move", {"direction": "fly"}), ToolFailure)
+        self.assertFalse(self.skill.connected)
 
     def test_named_robot_cannot_call_another_robots_tool(self):
         rospug = RoSPugSkill("http://192.0.2.10:8765", dry_run=True)
@@ -155,8 +140,8 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(frame)
 
     def test_unnamed_robot_action_requires_identification_from_this_frame(self):
-        decision = {"name": "robot_action", "arguments": {"action": "wave"}}
-        with patch.object(self.skill.tools, "_send_action") as send:
+        decision = {"name": "tonypi_call_tool", "arguments": {"tool_name": "do_action", "arguments": {"name": "wave"}}}
+        with patch.object(self.skill.tools, "call") as send:
             result, frame = self.agent._apply_decision(
                 decision, b"current frame", "wave", threading.Event(),
                 from_glasses=False, identified_target={"name": None},
@@ -170,9 +155,9 @@ class AgentTests(unittest.TestCase):
         release = threading.Event()
         with patch.object(live_agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
             start = time.monotonic()
-            self.assertEqual(live_agent.handle_transcript("Hey Glasses, connect TonyPi"), "Connected to TonyPi.")
+            self.assertEqual(live_agent.handle_transcript("Hey Glasses, connect TonyPi"), "TonyPi is balancing (dry run).")
             self.assertEqual(live_agent.handle_transcript("Hey Glasses, TonyPi status"),
-                             "TonyPi is connected.")
+                             "TonyPi is balancing (dry run).")
             self.assertLess(time.monotonic() - start, 0.5)
             release.set()
             live_agent.feedback_queue.join()
@@ -285,19 +270,21 @@ class AgentTests(unittest.TestCase):
     def test_stop_interrupts_motion_and_discards_commands_queued_before_it(self):
         moving = threading.Event()
         responses = []
-        self.skill.tools.pulse_seconds = 5
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
         self.router.route = Mock(return_value={
-            "name": "robot_action", "arguments": {"action": "forward"},
+            "name": "tonypi_call_tool", "arguments": {"tool_name": "balanced_move", "arguments": {"direction": "forward"}},
             "id": "move-1", "history": [],
         })
         epoch = self.agent.command_epoch
 
-        def send(action):
-            if action == "forward":
+        def send(name, arguments, cancel):
+            if name == "balanced_move":
                 moving.set()
+                cancel.wait(2)
+                return ToolFailure("Workflow stopped.")
+            return "Stop requested."
 
-        with patch.object(self.skill.tools, "_send_action", side_effect=send) as sent:
+        with patch.object(self.skill.tools, "call", side_effect=send) as sent:
             worker = threading.Thread(
                 target=lambda: responses.append(self.agent.handle_transcript(
                     "Hey Glasses, move TonyPi forward")),
@@ -305,26 +292,25 @@ class AgentTests(unittest.TestCase):
             )
             worker.start()
             self.assertTrue(moving.wait(2))
-            self.assertEqual(self.agent.handle_transcript("Hey Glasses, stop"), "TonyPi is standing still.")
+            self.assertEqual(self.agent.handle_transcript("Hey Glasses, stop"), "Stop requested.")
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive())
             self.assertEqual(responses, ["Workflow stopped."])
             self.assertIsNone(self.agent.handle_command("move backward", epoch=epoch))
         actions = [call.args[0] for call in sent.call_args_list]
-        self.assertEqual(actions[0], "forward")
-        self.assertTrue(all(action == "stand" for action in actions[1:]))
+        self.assertEqual(actions, ["balanced_move", "stop_balanced_move"])
         self.router.route.assert_called_once()
 
     def test_workflow_halts_on_ambiguous_motion_failure(self):
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
         self.router.route = Mock(return_value={
-            "name": "robot_action", "arguments": {"action": "forward"},
+            "name": "tonypi_call_tool", "arguments": {"tool_name": "balanced_move", "arguments": {"direction": "forward"}},
             "id": "move-1", "history": [],
         })
-        with patch.object(self.skill.tools, "_send_action", side_effect=[TimeoutError(), None]) as send:
+        with patch.object(self.skill.tools, "call", return_value=ToolFailure("did not confirm")) as send:
             self.assertIn("did not confirm", self.agent.handle_transcript(
                 "Hey Glasses, move TonyPi forward"))
-        self.assertEqual([call.args[0] for call in send.call_args_list], ["forward", "stand"])
+        send.assert_called_once()
         self.router.route.assert_called_once()
 
 
@@ -335,8 +321,8 @@ class GeminiTests(unittest.TestCase):
         glasses_capture = Mock(side_effect=AssertionError("No glasses view is available"))
         agent = module.VoiceAgent(router, [skill], feedback=False, frame_capture=glasses_capture)
         responses = [
-            {"steps": [{"type": "function_call", "name": "capture_tonipy_stream",
-                        "id": "camera-1", "arguments": {}}]},
+            {"steps": [{"type": "function_call", "name": "tonypi_call_tool",
+                        "id": "camera-1", "arguments": {"tool_name": "camera_snapshot", "arguments": {}}}]},
             {"steps": [{"type": "model_output", "content": [
                 {"type": "text", "text": "TonyPi sees a chair."},
             ]}]},
@@ -346,7 +332,7 @@ class GeminiTests(unittest.TestCase):
         ]
         with patch.object(module, "get_json", return_value={"sessions": []}), \
              patch.object(module, "record_event"), \
-             patch("skills.tonypi.skill.snapshot_jpeg", return_value=b"tonypi-jpeg"), \
+             patch.object(skill.tools, "call", return_value=ToolImageResult("Snapshot", b"tonypi-jpeg")), \
              patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.side_effect = [
                 io.BytesIO(json.dumps(response).encode()) for response in responses
@@ -366,15 +352,15 @@ class GeminiTests(unittest.TestCase):
         glasses_capture = Mock(side_effect=AssertionError("Use TonyPi's camera"))
         agent = module.VoiceAgent(router, [skill], feedback=False, frame_capture=glasses_capture)
         responses = [
-            {"steps": [{"type": "function_call", "name": "capture_tonipy_stream",
-                        "id": "camera-1", "arguments": {}}]},
+            {"steps": [{"type": "function_call", "name": "tonypi_call_tool",
+                        "id": "camera-1", "arguments": {"tool_name": "camera_snapshot", "arguments": {}}}]},
             {"steps": [{"type": "model_output", "content": [
                 {"type": "text", "text": "TonyPi sees a table."},
             ]}]},
         ]
         with patch.object(module, "get_json", return_value={}), \
              patch.object(module, "record_event"), \
-             patch("skills.tonypi.skill.snapshot_jpeg", return_value=b"tonypi-jpeg") as capture, \
+             patch.object(skill.tools, "call", return_value=ToolImageResult("Snapshot", b"tonypi-jpeg")) as capture, \
              patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.side_effect = [
                 io.BytesIO(json.dumps(response).encode()) for response in responses
@@ -384,76 +370,30 @@ class GeminiTests(unittest.TestCase):
                 "TonyPi sees a table.",
             )
             continued = json.loads(open_url.call_args_list[1].args[0].data)["input"]
-        capture.assert_called_once_with("http://192.168.1.9:8081/stream")
+        self.assertEqual(capture.call_args.args[0], "camera_snapshot")
         glasses_capture.assert_not_called()
         self.assertFalse(skill.connected)
         image = continued[-1]["result"][1]
         self.assertEqual(image["type"], "image")
         self.assertEqual(base64.b64decode(image["data"]), b"tonypi-jpeg")
 
-    def test_tonypi_snapshot_failure_is_a_tool_failure(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        with patch("skills.tonypi.skill.snapshot_jpeg", side_effect=ObservationError("offline")):
-            result = skill.execute("capture_tonipy_stream", {})
-        self.assertIsInstance(result, module.ToolFailure)
-        self.assertFalse(skill.connected)
-
-    def test_tonypi_snapshot_recovers_stream_then_retries_once(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        with patch("skills.tonypi.skill.snapshot_jpeg", side_effect=[
-            ObservationError("stalled"), b"fresh-jpeg",
-        ]) as capture, patch.object(skill.tools, "recover_camera_stream", return_value=True) as recover:
-            result = skill.execute("capture_tonipy_stream", {})
-        self.assertIsInstance(result, ToolImageResult)
-        self.assertEqual(result.jpeg, b"fresh-jpeg")
-        recover.assert_called_once_with()
-        self.assertEqual(capture.call_count, 2)
-
-    def test_tonypi_scan_moves_head_and_captures_five_labeled_views(self):
-        upper = TonyPiUpperBody(None, dry_run=True)
-        skill = TonyPiSkill("192.168.1.9", dry_run=True, upper_body=upper)
-        self.assertIn("tonypi_scan_surroundings", {
-            tool["name"] for tool in skill.tool_schemas
-        })
-        self.assertIsInstance(skill.execute("tonypi_scan_surroundings", {}), ToolFailure)
-        skill.tools.connected = True
-        with patch("skills.tonypi.skill.SCAN_SETTLE_SECONDS", 0), \
-             patch("skills.tonypi.skill.snapshot_jpeg", side_effect=[
-                 f"frame-{index}".encode() for index in range(5)
-             ]) as capture, patch.object(upper, "execute", wraps=upper.execute) as move:
-            result = skill.execute("tonypi_scan_surroundings", {})
-        self.assertIsInstance(result, ToolFramesResult)
-        self.assertEqual([label for label, _ in result.frames], [
-            "TonyPi left view", "TonyPi right view", "TonyPi up view",
-            "TonyPi down view", "TonyPi center view",
-        ])
-        self.assertEqual(result.frames[-1][1], b"frame-4")
-        self.assertEqual(capture.call_count, 5)
-        self.assertEqual([call.args[1] for call in move.call_args_list], [
-            {"pan": 1750, "tilt": 1500}, {"pan": 1250, "tilt": 1500},
-            {"pan": 1500, "tilt": 1750}, {"pan": 1500, "tilt": 1250},
-            {"pan": 1500, "tilt": 1500},
-        ])
-
     def test_tonypi_scan_delivers_all_frames_to_model(self):
-        upper = TonyPiUpperBody(None, dry_run=True)
-        skill = TonyPiSkill("192.168.1.9", dry_run=True, upper_body=upper)
-        skill.tools.connected = True
+        skill = TonyPiSkill("192.168.1.9", dry_run=True)
         agent = module.VoiceAgent(module.GeminiRouter("test-key", "test-model"),
                                   [skill], feedback=False)
         responses = [
-            {"steps": [{"type": "function_call", "name": "tonypi_scan_surroundings",
-                        "id": "scan-1", "arguments": {}}]},
+            {"steps": [{"type": "function_call", "name": "tonypi_call_tool",
+                        "id": "scan-1", "arguments": {"tool_name": "look_around", "arguments": {}}}]},
             {"steps": [{"type": "model_output", "content": [{
                 "type": "text", "text": "I see a chair to the left and a shelf to the right.",
             }]}]},
         ]
         with patch.object(module, "get_json", return_value={}), \
              patch.object(module, "record_event"), \
-             patch("skills.tonypi.skill.SCAN_SETTLE_SECONDS", 0), \
-             patch("skills.tonypi.skill.snapshot_jpeg", side_effect=[
-                 f"frame-{index}".encode() for index in range(5)
-             ]), patch.object(module, "urlopen") as open_url:
+             patch.object(skill.tools, "call", return_value=ToolFramesResult("Views", tuple(
+                 (f"TonyPi {label} view", f"frame-{index}".encode())
+                 for index, label in enumerate(("left", "right", "up", "down", "center"))
+             ))), patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.side_effect = [
                 io.BytesIO(json.dumps(response).encode()) for response in responses
             ]
@@ -472,91 +412,10 @@ class GeminiTests(unittest.TestCase):
             f"frame-{index}".encode() for index in range(5)
         ])
 
-    def test_tonypi_scan_stops_before_next_head_move_when_cancelled(self):
-        upper = TonyPiUpperBody(None, dry_run=True)
-        skill = TonyPiSkill("192.168.1.9", dry_run=True, upper_body=upper)
-        skill.tools.connected = True
-        cancel = threading.Event()
-
-        def capture(url):
-            cancel.set()
-            return b"first-frame"
-
-        with patch("skills.tonypi.skill.SCAN_SETTLE_SECONDS", 0), \
-             patch("skills.tonypi.skill.snapshot_jpeg", side_effect=capture) as camera, \
-             patch.object(upper, "execute", wraps=upper.execute) as move:
-            result = skill.execute_step("tonypi_scan_surroundings", {}, cancel)
-        self.assertIsInstance(result, ToolFailure)
-        self.assertEqual(move.call_count, 1)
-        camera.assert_called_once()
-
-    def test_visual_step_requires_a_frame_then_returns_new_image_without_calibration(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        skill.tools.connected = True
-        skill.begin_workflow()
-        arguments = {"target": "chair", "action": "forward_step"}
-        self.assertIsInstance(skill.execute("tonypi_visual_step", arguments), ToolFailure)
-        with patch("skills.tonypi.skill.snapshot_jpeg", side_effect=[b"before", b"after"]), \
-             patch.object(skill.tools, "robot_action", return_value="Step accepted.") as action:
-            self.assertIsInstance(skill.execute("capture_tonipy_stream", {}), ToolImageResult)
-            result = skill.execute("tonypi_visual_step", arguments)
-        self.assertIsInstance(result, ToolImageResult)
-        self.assertEqual(result.jpeg, b"after")
-        action.assert_called_once()
-        self.assertEqual(action.call_args.args[0], "forward_step")
-        self.assertEqual(skill.visual_steps, 1)
-
-    def test_visual_steps_can_continue_past_previous_count_limit(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        skill.tools.connected = True
-        skill.begin_workflow()
-        with patch("skills.tonypi.skill.snapshot_jpeg", return_value=b"frame"), \
-             patch.object(skill.tools, "robot_action", return_value="Step accepted.") as action:
-            skill.execute("capture_tonipy_stream", {})
-            for _ in range(7):
-                self.assertIsInstance(skill.execute(
-                    "tonypi_visual_step", {"target": "chair", "action": "forward_step"},
-                ), ToolImageResult)
-        self.assertEqual(action.call_count, 7)
-
-    def test_visual_approach_requires_large_lower_frame_target_before_success(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        skill.tools.connected = True
-        skill.begin_workflow()
-        with patch("skills.tonypi.skill.snapshot_jpeg", return_value=b"frame"), \
-             patch.object(skill.tools, "robot_action", return_value="Step accepted."):
-            skill.execute("capture_tonipy_stream", {})
-            skill.execute("tonypi_visual_step", {
-                "target": "chair", "action": "forward_step",
-            })
-        self.assertTrue(skill.needs_visual_completion)
-        result = skill.execute("tonypi_finish_approach", {
-            "status": "very_close", "target_box": {
-                "left": 300, "top": 300, "right": 600, "bottom": 850,
-            },
-        })
-        self.assertIn("does not yet fill", result)
-        self.assertTrue(skill.needs_visual_completion)
-        result = skill.execute("tonypi_finish_approach", {
-            "status": "very_close", "target_box": {
-                "left": 100, "top": 100, "right": 900, "bottom": 950,
-            },
-        })
-        self.assertIn("visual closeness", result)
-        self.assertFalse(skill.needs_visual_completion)
-
-    def test_visual_approach_uncertainty_stops_without_arrival_claim(self):
-        skill = TonyPiSkill("192.168.1.9", dry_run=True)
-        skill.visual_steps = 1
-        result = skill.execute("tonypi_finish_approach", {"status": "uncertain"})
-        self.assertIsInstance(result, ToolFailure)
-        self.assertIn("uncertain", result)
-        self.assertFalse(skill.needs_visual_completion)
-
     def test_request_contains_command_image_actual_tools_and_high_thinking(self):
         response = io.BytesIO(json.dumps({"steps": [{
-            "type": "function_call", "name": "robot_action", "id": "wave-1",
-            "arguments": {"action": "wave"},
+            "type": "function_call", "name": "tonypi_call_tool", "id": "wave-1",
+            "arguments": {"tool_name": "do_action", "arguments": {"name": "wave"}},
         }]}).encode())
         with patch.object(module, "urlopen") as open_url:
             open_url.return_value.__enter__.return_value = response
@@ -565,10 +424,10 @@ class GeminiTests(unittest.TestCase):
                 connected=None, frame=b"jpeg frame",
             )
             payload = json.loads(open_url.call_args.args[0].data)
-        self.assertEqual(result["arguments"]["action"], "wave")
+        self.assertEqual(result["arguments"]["arguments"]["name"], "wave")
         self.assertEqual(len(payload["input"][0]["content"]), 2)
         self.assertEqual(payload["input"][0]["content"][1]["type"], "image")
-        self.assertIn("robot_action", {tool["name"] for tool in payload["tools"]})
+        self.assertIn("tonypi_call_tool", {tool["name"] for tool in payload["tools"]})
         self.assertEqual(payload["generation_config"]["thinking_level"], "high")
 
     def test_gemini_receives_only_previous_commands_and_final_replies(self):
@@ -654,7 +513,7 @@ class GeminiTests(unittest.TestCase):
             "VOICE_AGENT_SKILLS": "tonypi", "TONYPI_HOST": "192.0.2.10",
         }, dry_run=True)
         self.assertEqual(robot.identifier, "tonypi")
-        self.assertEqual(robot.tools.host, "192.0.2.10")
+        self.assertEqual(robot.tools.base_url, "http://192.0.2.10:8085")
         self.assertTrue(robot.tools.dry_run)
 
     def test_flow_stops_at_tool_limit(self):
@@ -737,7 +596,7 @@ class GeminiTests(unittest.TestCase):
 
         decisions = Mock(side_effect=[
             {"calls": [
-                {"name": "capture_tonipy_stream", "id": "camera-1", "arguments": {}},
+                {"name": "camera_snapshot", "id": "camera-1", "arguments": {}},
                 {"name": "tonypi_visual_step", "id": "move-1", "arguments": {
                     "target": "chair", "action": "forward_step",
                 }},
@@ -751,7 +610,7 @@ class GeminiTests(unittest.TestCase):
         )
         self.assertIn("checked the new image", result)
         execute.assert_called_once()
-        self.assertEqual(execute.call_args.args[0]["name"], "capture_tonipy_stream")
+        self.assertEqual(execute.call_args.args[0]["name"], "camera_snapshot")
         self.assertEqual(decisions.call_count, 2)
 
     def test_model_retry_does_not_repeat_previous_tool(self):

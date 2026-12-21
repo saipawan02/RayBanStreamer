@@ -138,6 +138,9 @@ class ExecutionFlow:
             "answer": decision.get("answer", "") if not calls else "",
         })
         if not calls:
+            if decision.get("unverified_action"):
+                return {"reply": "I couldn't verify that action. Check the robot before retrying.",
+                        "outcome": "unverified_action"}
             if ctx["completion_required"]():
                 if state["completion_retries"] >= 2:
                     return {

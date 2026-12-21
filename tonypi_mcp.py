@@ -4,16 +4,21 @@
 Talks to:
   - head-hand_server.py (default http://192.168.1.7:8084)
   - Watchtower-Lite / TonyPi action server (default http://192.168.1.7:8082)
+  - balance service (default http://192.168.1.7:8085): balanced_move, balance_status,
+    stop_balanced_move, list_actions, do_action (wave, bow, ...), skill_guide (/skills.md).
+    It owns the servo board while running (8082/8084 unavailable).
 
 Configure via environment variables:
   TONYPI_HOST        Robot host (legacy alias: TONYPI_IP; default: 192.168.1.7)
   TONYPI_HEAD_PORT   Head endpoint (defaults to TONYPI_HH_PORT)
   TONYPI_HH_PORT     Head/hand server port (default: 8084)
   TONYPI_ACTION_PORT Body action server port (default: 8082)
+  TONYPI_BALANCE_PORT Balance service port (default: 8085)
 """
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -324,6 +329,119 @@ def walk(
     """Walk or turn TonyPi using Watchtower-Lite gait actions."""
     action_name = WALK_MAP[direction]
     return _request_json(_action_url(action_name), timeout=8.0)
+
+
+# --- Balanced movement (balance service :8085, /home/pi/wtlite/self_balance/balance_server.py) ---
+# The balance service keeps TonyPi balancing in place all the time (ankle corrections, catch steps
+# when pushed, automatic get-up after a fall) and runs these movements on top of it. It owns the
+# servo board, so while it runs the Watchtower-Lite actions (:8082) and the head/hand server (:8084)
+# are not available.
+
+BALANCE_PORT = int(os.environ.get("TONYPI_BALANCE_PORT", "8085"))
+BALANCED_DIRECTIONS = {  # direction -> (service direction, steps per cycle)
+    "forward": ("forward", 2),
+    "backward": ("backward", 2),
+    "turn_left": ("left", 1),
+    "turn_right": ("right", 1),
+}
+
+
+def _balance_url(path: str) -> str:
+    return f"http://{PI_IP}:{BALANCE_PORT}{path}"
+
+
+@mcp.tool()
+def balanced_move(
+    direction: Literal["forward", "backward", "turn_left", "turn_right"],
+    steps: int = 2,
+    wait: bool = True,
+) -> dict:
+    """Walk or turn TonyPi with self-balancing (pushes are absorbed, falls trigger a get-up).
+
+    steps: forward/backward steps (rounded up to pairs) or turn steps, 1-40.
+    wait: block until the movement finishes and return its result (done / unsteady / fall).
+    Backward is experimental: it travels but wobbles and has no push reactions yet.
+    """
+    if not 1 <= steps <= 40:
+        return {"ok": False, "error": "steps must be 1..40"}
+    service_dir, per_cycle = BALANCED_DIRECTIONS[direction]
+    cycles = min(20, -(-steps // per_cycle))
+    queued = _request_json(_balance_url("/move"), {"direction": service_dir, "cycles": cycles})
+    if not queued.get("ok") or not wait:
+        return queued
+    return _wait_for_job(queued["data"]["id"], 15 + 2.0 * cycles)
+
+
+@mcp.tool()
+def balance_status() -> dict:
+    """Balance service state: balancing / waiting / recovering, current phase and tilt, the running or
+    last movement, queued movements, and recent events (pushes, catch steps, falls, get-ups)."""
+    return _request_json(_balance_url("/status"))
+
+
+@mcp.tool()
+def stop_balanced_move() -> dict:
+    """Stop the current balanced movement after its current step cycle and drop queued ones.
+    TonyPi keeps balancing in place."""
+    return _request_json(_balance_url("/stop"), {})
+
+
+def _wait_for_job(job_id: int, timeout: float) -> dict:
+    """Poll /status until last_job is this job (done / fall / unsteady) or the timeout passes."""
+    deadline = time.monotonic() + timeout
+    status: dict = {}
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        result = _request_json(_balance_url("/status"))
+        if not result.get("ok"):
+            continue
+        status = result["data"]
+        last = status.get("last_job") or {}
+        if last.get("id") == job_id:
+            return {"ok": last.get("state") == "done", "job": last, "recent": status.get("recent", [])[-6:]}
+        if status.get("state") != "running" and not status.get("job"):
+            return {"ok": False, "error": f"balance service {status.get('state')}: {status.get('reason')}",
+                    "recent": status.get("recent", [])[-6:]}
+    return {"ok": False, "error": "timed out waiting for the action", "status": status}
+
+
+@mcp.tool()
+def list_actions() -> dict:
+    """Gestures TonyPi can play through the balance service (wave, bow, jugong, chest, twist, punches,
+    kicks, squat, move_up/put_down...), each with its duration in seconds and a description."""
+    return _request_json(_balance_url("/actions"))
+
+
+@mcp.tool()
+def do_action(name: str, slow: float = 1.0, wait: bool = True) -> dict:
+    """Play a gesture such as "wave" (greeting) or "bow" with the balance service: ankle balance stays
+    on and a fall triggers the automatic get-up. Use list_actions() for the names.
+
+    slow: 1-3, stretches the action in time (1.5+ is safer for kicks).
+    wait: block until it finishes and return its result (done / fall).
+    """
+    if not 1.0 <= slow <= 3.0:
+        return {"ok": False, "error": "slow must be 1..3"}
+    queued = _request_json(_balance_url("/action"), {"name": name, "slow": slow})
+    if not queued.get("ok") or not wait:
+        return queued
+    seconds = 10.0
+    listed = _request_json(_balance_url("/actions"))
+    for item in (listed.get("data") or {}).get("actions", []) if listed.get("ok") else []:
+        if item.get("name") == name:
+            seconds = float(item.get("seconds", seconds))
+    # queue wait (a running movement) + the action + a possible get-up
+    return _wait_for_job(queued["data"]["id"], 20.0 + seconds * slow + 15.0)
+
+
+@mcp.tool()
+def skill_guide() -> dict:
+    """How to drive TonyPi safely (rules, tools, gestures, examples): the skills.md served by the
+    balance service at /skills.md. Read it before planning a sequence of movements."""
+    result = _request_json(_balance_url("/skills.md"))
+    if result.get("ok"):
+        return {"ok": True, "url": _balance_url("/skills.md"), "markdown": result["data"]}
+    return result
 
 
 if __name__ == "__main__":

@@ -1,172 +1,113 @@
-"""TonyPi skill registered with the voice agent."""
-import time
+"""TonyPi skill backed by the live balance service at port 8085."""
+
+from __future__ import annotations
+
+import json
+import re
 from pathlib import Path
 from threading import Event
+from urllib.parse import urlsplit
 
-from workflow import ToolFailure, ToolFramesResult, ToolImageResult
+from jsonschema import Draft202012Validator
 
-from .actuators import arm_motor_reference
-from .motion import TOOL_NAME as ARM_MOTION_TOOL
-from .target_approach import PHRASES as TARGET_PHRASES
-from .target_approach import TOOL_NAMES as TARGET_NAMES
-from .target_approach import TOOL_SCHEMAS as TARGET_TOOLS
-from .target_approach import (
-    ObservationError, TargetNavigator, TargetSettings, snapshot, snapshot_jpeg,
-)
-from .tools import ACTION_NAMES, TonyPiTools
-from .upper_body import PHRASES as MCP_PHRASES
-from .upper_body import TOOL_NAMES as MCP_NAMES
-from .upper_body import TOOL_SCHEMAS as MCP_TOOLS
-from .upper_body import TonyPiUpperBody
+from workflow import ToolFailure
+
+from .tools import TonyPiTools
+
 
 PHRASES = (
-    "connect tony pie", "connect to tony pie", "disconnect tony pie",
-    "move forward", "go forward",
-    "move backward", "go backward", "turn left", "turn right", "stand",
-    "stop", "stop robot", "wave", "what robot is connected", "robot status",
-    "capture tonypi stream", "what does tonypi see", "show me what tonypi sees",
-    "what is in front of tonypi", "what is in front of you",
-    "look through tonypi camera", "tonypi look around",
+    "tonypi", "tony pi", "tony pie", "walk", "move forward", "move backward",
+    "turn left", "turn right", "wave", "bow", "look around", "look left",
+    "look right", "look up", "look down", "camera", "robot status",
 )
-VISUAL_ACTIONS = ("turn_left", "turn_right", "forward_step")
-SCAN_POSES = (
-    ("left", 1750, 1500),
-    ("right", 1250, 1500),
-    ("up", 1500, 1750),
-    ("down", 1500, 1250),
-    ("center", 1500, 1500),
-)
-SCAN_SETTLE_SECONDS = 0.6
-SCAN_TOOL = {
-    "type": "function", "name": "tonypi_scan_surroundings",
-    "description": "Look around with TonyPi's head only. Move through left, right, up, down, "
-                   "and center absolute positions, capture a fresh camera image at each, "
-                   "and return all labeled views for a scene description. Does not turn the body.",
-    "parameters": {"type": "object", "properties": {}},
-}
+
 TOOLS = [
-    {"type": "function", "name": name, "description": description,
-     "parameters": {"type": "object", "properties": {}}}
-    for name, description in (
-        ("connect_tonypi", "Connect TonyPi's control services; this does not "
-         "capture a camera frame."),
-        ("disconnect_tonypi", "Stop and disconnect TonyPi"),
-        ("tonypi_status", "Report only whether TonyPi's control connection is active. "
-         "This tool cannot see the camera or describe a scene."),
-    )
+    {"type": "function", "name": "skill_guide", "description": "Read TonyPi’s balance guide.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "balance_status",
+     "description": "Read TonyPi's balance state, phase, tilt, current job, and recent events.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "balanced_move",
+     "description": "Move TonyPi through the balance service. Check balance_status first and wait for completion.",
+     "parameters": {"type": "object", "properties": {
+         "direction": {"type": "string", "enum": ["forward", "backward", "turn_left", "turn_right"]},
+         "steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 2},
+         "wait": {"type": "boolean", "default": True},
+     }, "required": ["direction"], "additionalProperties": False}},
+    {"type": "function", "name": "stop_balanced_move",
+     "description": "Stop the current balance movement and clear queued movements.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "list_actions",
+     "description": "List the gestures currently offered by this TonyPi.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "do_action",
+     "description": "Play one gesture from list_actions, such as wave or bow. Wait by default.",
+     "parameters": {"type": "object", "properties": {
+         "name": {"type": "string"},
+         "slow": {"type": "number", "minimum": 1, "maximum": 3, "default": 1},
+         "wait": {"type": "boolean", "default": True},
+     }, "required": ["name"], "additionalProperties": False}},
+    {"type": "function", "name": "look_around",
+     "description": "Sweep TonyPi's head, capture views at each stop, and return the views.",
+     "parameters": {"type": "object", "properties": {
+         "tilt": {"type": "integer", "minimum": 1000, "maximum": 2000, "default": 1500},
+         "span": {"type": "integer", "minimum": 100, "maximum": 700, "default": 600},
+         "stops": {"type": "integer", "minimum": 2, "maximum": 9, "default": 5},
+     }, "additionalProperties": False}},
+    {"type": "function", "name": "camera_snapshot",
+     "description": "Capture one fresh image from TonyPi's head camera.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "move_head",
+     "description": "Move TonyPi's head to absolute pan and tilt PWM values.",
+     "parameters": {"type": "object", "properties": {
+         "pan": {"type": "integer", "minimum": 800, "maximum": 2200},
+         "tilt": {"type": "integer", "minimum": 1000, "maximum": 2000},
+     }, "required": ["pan", "tilt"], "additionalProperties": False}},
+    {"type": "function", "name": "center_head",
+     "description": "Center TonyPi's head.",
+     "parameters": {"type": "object", "properties": {}}},
 ]
-TOOLS.append({
-    "type": "function", "name": "capture_tonipy_stream",
-    "description": "Capture TonyPi's own camera to answer an open-ended scene question, "
-                   "including 'what's in front of you?' when addressing TonyPi. "
-                   "Use this when no specific target was named. Return the image to the model.",
-    "parameters": {"type": "object", "properties": {}},
-})
-TOOLS.append({
-    "type": "function", "name": "tonypi_visual_step",
-    "description": "Make one short TonyPi movement toward a named visible object using the "
-                   "fresh TonyPi camera image from the previous tool result. "
-                   "Returns a new camera image for the next decision. Use one call at a time; "
-                   "do not batch steps or claim a measured stopping distance.",
-    "parameters": {"type": "object", "properties": {
-        "target": {"type": "string", "description": "Object identified in TonyPi's latest image."},
-        "action": {"type": "string", "enum": list(VISUAL_ACTIONS)},
-    }, "required": ["target", "action"]},
-})
-TOOLS.append({
-    "type": "function", "name": "tonypi_finish_approach",
-    "description": "Finish a TonyPi visual approach using the latest camera frame. "
-                   "For very_close, give the target's bounds in 0-1000 image coordinates. "
-                   "Only confirm closeness when the target occupies a large part of the image "
-                   "and reaches its lower region. Otherwise continue short visual steps or "
-                   "finish as blocked, lost, or uncertain.",
-    "parameters": {"type": "object", "properties": {
-        "status": {"type": "string", "enum": ["very_close", "blocked", "lost", "uncertain"]},
-        "target_box": {"type": "object", "properties": {
-            key: {"type": "integer", "minimum": 0, "maximum": 1000}
-            for key in ("left", "top", "right", "bottom")
-        }, "required": ["left", "top", "right", "bottom"]},
-    }, "required": ["status"]},
-})
-TOOLS.append({
-    "type": "function", "name": "robot_action",
-    "description": "Perform one requested preset TonyPi action such as stand or wave. "
-                   "For image-guided approach to an object, use tonypi_visual_step instead.",
-    "parameters": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": list(ACTION_NAMES),
-                   "description": "Use forward_step for one counted forward step."}},
-        "required": ["action"]},
-})
 
 
 class TonyPiSkill:
     identifier = "tonypi"
+    visually_identifiable = True
     target_aliases = ("tonypi", "tony pi", "tony pie")
-    vision_tools = frozenset({"robot_action"})
-    vision_phrases = frozenset({
-        "wave", "move forward", "go forward", "move backward", "go backward",
-        "turn left", "turn right",
-    })
+    description = "TonyPi humanoid balance, walking, gestures, head controls and camera."
     visual_description = (
-        "TonyPi is a humanoid: an upright white robot "
-        "standing on two legs, with two articulated arms and open claw-like hands. "
-        "It has a boxy white chest with a black pulse waveform, a small head with "
-        "one round camera lens, black rectangular joint servos, and broad flat "
-        "silver feet. Its upright two-arm, two-leg layout is the strongest cue. "
-        "Exposed servos or a camera alone do not distinguish it from RoSPug."
+        "TonyPi is a small white humanoid robot with two legs, two arms, a head-mounted camera, "
+        "and a balance service."
     )
 
-    def __init__(
-        self, host: str, *, dry_run: bool = False, password: str | None = None,
-        head_hand_port: int = 8084,
-        upper_body: TonyPiUpperBody | None = None,
-        target_settings: TargetSettings | None = None,
-    ):
-        self.tools = TonyPiTools(
-            host, dry_run=dry_run, password=password, head_hand_port=head_hand_port,
-        )
-        self.upper_body = upper_body
-        self.phrases = PHRASES + (MCP_PHRASES if upper_body else ()) + (
-            TARGET_PHRASES if target_settings else ()
-        )
-        if target_settings:
-            self.phrases += tuple(
-                f"{verb} {profile.name.lower()}"
-                for profile in target_settings.profiles
-                for verb in ("find", "go to", "stand next to")
-            )
-        self.tool_schemas = [
-            *TOOLS, *((SCAN_TOOL, *MCP_TOOLS) if upper_body else ()),
-            *(TARGET_TOOLS if target_settings else ()),
-        ]
-        camera_url = f"http://{host}:8081/stream"
-        self.camera_url = camera_url
-        self.last_visual_frame_at: float | None = None
-        self.visual_steps = 0
-        self.visual_finished = False
-        self.navigator = TargetNavigator(
-            target_settings, self.tools, upper_body, lambda: snapshot(camera_url),
-        ) if target_settings else None
-        # Other skills can consume this without duplicating robot configuration.
+    def __init__(self, base_url: str, *, dry_run: bool = False):
+        self.begin_workflow()
+        if "://" not in base_url:
+            base_url = f"http://{base_url}:8085"
+        self.tools = TonyPiTools(base_url, dry_run=dry_run)
+        self.phrases = PHRASES
+        self.operations = {t["name"]: t for t in self.tools.catalog(TOOLS)}
+        self.tool_schemas = [{
+            "type": "function", "name": "tonypi_call_tool",
+            "description": "Run one TonyPi operation with automatic readiness and follow-up "
+                           "status checks. Use balance_status only for explicit status questions.",
+            "parameters": {"type": "object", "properties": {
+                "tool_name": {"type": "string", "enum": list(self.operations)},
+                "arguments": {"type": "object", "description": "Exact operation arguments from the TonyPi guide."},
+            }, "required": ["tool_name", "arguments"], "additionalProperties": False},
+        }]
+        self.camera_url = f"http://{urlsplit(base_url).hostname}:8081/stream"
         self.stream_resources = [{
             "name": "TonyPi camera",
-            "aliases": ("tonypi", "tony pie", "tony pi"),
-            "url": camera_url,
+            "aliases": self.target_aliases,
+            "url": self.camera_url,
         }]
 
     @property
     def instructions(self) -> str:
-        instructions = Path(__file__).with_name("skills.md").read_text(encoding="utf-8")
-        if not instructions.strip():
-            raise ValueError("TonyPi skill instructions are empty")
-        if self.upper_body is not None:
-            instructions += (
-                f"\n{arm_motor_reference()}\n"
-            )
-        if self.navigator and self.navigator.settings.profiles:
-            profiles = ", ".join(profile.name for profile in self.navigator.settings.profiles)
-            return instructions + f"\nConfigured visual target names: {profiles}.\n"
-        return instructions
+        path = Path(__file__).with_name("skills.md")
+        schemas = {name: op["parameters"] for name, op in self.operations.items()}
+        return (self.tools.guide + "\n" + path.read_text(encoding="utf-8")
+                + "\nOperation argument schemas: " + json.dumps(schemas))
 
     @property
     def connected(self) -> bool:
@@ -174,171 +115,64 @@ class TonyPiSkill:
 
     @property
     def context(self) -> str:
-        return "TonyPi connected" if self.connected else "No robot connected"
+        return "TonyPi balance service running" if self.connected else "TonyPi balance service unavailable"
 
     def reset(self) -> None:
-        try:
-            self.tools.reset()
-        finally:
-            if self.navigator is not None:
-                self.navigator.calibrated_widths.clear()
-            if self.upper_body is not None:
-                self.upper_body.close()
+        self.tools.connected = False
+        self.begin_workflow()
 
     def begin_workflow(self) -> None:
-        self.last_visual_frame_at = None
-        self.visual_steps = 0
-        self.visual_finished = False
+        self.action_results: list[dict] = []
 
-    @property
-    def needs_visual_completion(self) -> bool:
-        return self.visual_steps > 0 and not self.visual_finished
+    def supports_reply(self, answer: str) -> bool:
+        """Check assertions in model output only. Never infer a tool from speech."""
+        if not re.search(
+            r"\b(?:tony\s*pi(?:e)?|robot|he|it|i)\s+(?:(?:is|has|just|now|successfully)\s+)*"
+            r"(?:wav(?:ed|es|ing)|bow(?:ed|s|ing))\b", answer, re.I,
+        ):
+            return True
+        for gesture, stem in (("wave", "wav"), ("bow", "bow")):
+            if re.search(rf"\b{stem}(?:ed|es|s|ing)\b", answer, re.I) and not any(
+                entry["tool"] == "do_action" and entry["arguments"].get("name") == gesture
+                and not entry["simulated"] for entry in self.action_results
+            ):
+                return False
+        return True
 
     def start(self) -> str:
-        return self.execute("connect_tonypi", {})
-
-    def execute(self, name: str, arguments: dict) -> str | ToolImageResult | ToolFramesResult:
-        return self.execute_step(name, arguments, Event())
+        return self.execute("balance_status", {})
 
     def emergency_stop(self) -> str:
-        return self.tools.robot_action("stand")
+        return self.execute("stop_balanced_move", {})
 
-    def _capture_camera(self) -> bytes:
-        try:
-            return snapshot_jpeg(self.camera_url)
-        except ObservationError:
-            if not self.tools.recover_camera_stream():
-                raise
-            return snapshot_jpeg(self.camera_url)
+    def execute(self, name: str, arguments: dict):
+        return self.execute_step(name, arguments, Event())
 
-    def execute_step(
-        self, name: str, arguments: dict, cancel: Event,
-    ) -> str | ToolImageResult | ToolFramesResult:
+    def execute_step(self, name: str, arguments: dict, cancel: Event):
         if cancel.is_set():
             return ToolFailure("Workflow stopped.")
-        if not isinstance(arguments, dict):
-            return "That command is not available."
-        if name == "capture_tonipy_stream" and not arguments:
-            try:
-                image = self._capture_camera()
-                self.last_visual_frame_at = time.monotonic()
-                return ToolImageResult("Fresh TonyPi camera frame.", image)
-            except ObservationError:
-                return ToolFailure("I couldn't get a fresh TonyPi camera frame.")
-        if name == "tonypi_scan_surroundings" and not arguments:
-            if self.upper_body is None:
-                return ToolFailure("TonyPi's head controls are unavailable.")
-            if not self.connected:
-                return ToolFailure("Connect to TonyPi before scanning its surroundings.")
-            frames = []
-            for label, pan, tilt in SCAN_POSES:
-                if cancel.is_set():
-                    return ToolFailure("TonyPi's surroundings scan was stopped.")
-                moved = self.upper_body.execute(
-                    "tonypi_set_head", {"pan": pan, "tilt": tilt}, cancel,
-                )
-                if isinstance(moved, ToolFailure):
-                    return moved
-                if cancel.wait(SCAN_SETTLE_SECONDS):
-                    return ToolFailure("TonyPi's surroundings scan was stopped.")
-                try:
-                    jpeg = self._capture_camera()
-                except ObservationError:
-                    return ToolFailure(
-                        f"TonyPi's camera failed while scanning the {label} view."
-                    )
-                frames.append((f"TonyPi {label} view", jpeg))
-            self.last_visual_frame_at = time.monotonic()
-            return ToolFramesResult(
-                "Five fresh TonyPi camera views. Describe what is visible across these "
-                "directions; do not claim a full 360-degree view.",
-                tuple(frames),
-            )
-        if name == "tonypi_visual_step" and set(arguments) == {"target", "action"}:
-            target, action = arguments["target"], arguments["action"]
-            if not isinstance(target, str) or not target.strip() or action not in VISUAL_ACTIONS:
-                return ToolFailure("Choose a visible target and one short movement.")
-            if self.last_visual_frame_at is None:
-                return ToolFailure("Capture TonyPi's camera before a visual movement.")
-            if time.monotonic() - self.last_visual_frame_at > 20:
-                return ToolFailure("TonyPi's last camera frame is too old. Capture a fresh one.")
-            if not self.connected:
-                return ToolFailure("Connect to TonyPi before a visual movement.")
-            self.visual_steps += 1
-            result = self.tools.robot_action(action, cancel=cancel)
-            if isinstance(result, ToolFailure):
-                return result
-            if cancel.is_set():
-                return ToolFailure("Workflow stopped.")
-            try:
-                image = self._capture_camera()
-            except ObservationError:
-                return ToolFailure("TonyPi stopped, but its camera did not return the next frame.")
-            self.last_visual_frame_at = time.monotonic()
-            return ToolImageResult(
-                f"TonyPi completed one {action} toward {target.strip()} "
-                f"({self.visual_steps} short movements so far). Inspect the new image.",
-                image,
-            )
-        if name == "tonypi_finish_approach" and set(arguments) <= {"status", "target_box"}:
-            status = arguments.get("status")
-            if isinstance(status, str) and status in {"blocked", "lost", "uncertain"}:
-                self.visual_finished = True
-                return ToolFailure(f"TonyPi stopped because the target is {status} in its camera view.")
-            if status != "very_close" or self.last_visual_frame_at is None:
-                return ToolFailure("TonyPi needs a fresh camera frame before confirming proximity.")
-            if time.monotonic() - self.last_visual_frame_at > 20:
-                return ToolFailure("TonyPi's camera frame is too old to confirm proximity.")
-            box = arguments.get("target_box")
-            if not isinstance(box, dict) or set(box) != {"left", "top", "right", "bottom"}:
-                return "Give the visible target bounds from the latest frame, or keep observing."
-            if any(type(value) is not int or not 0 <= value <= 1000 for value in box.values()):
-                return "The target bounds were invalid; inspect the latest image again."
-            left, top, right, bottom = (box[key] for key in ("left", "top", "right", "bottom"))
-            width, height = right - left, bottom - top
-            if width <= 0 or height <= 0 or bottom < 900 or (width < 750 and height < 800):
-                return (
-                    "The target does not yet fill enough of the lower camera view to "
-                    "confirm visual closeness. Continue only if the path is clear."
-                )
-            self.visual_finished = True
-            return (
-                "TonyPi stopped with the target very large in its camera view. "
-                "This confirms visual closeness, not a measured distance."
-            )
-        if self.navigator is not None and name in TARGET_NAMES:
-            return self.navigator.execute(name, arguments, cancel)
-        if self.upper_body is not None and name in MCP_NAMES:
-            offline_preview = name == ARM_MOTION_TOOL and self.upper_body.dry_run
-            if not self.connected and not offline_preview:
-                return ToolFailure("Connect to TonyPi before moving its head, arm, or grippers.")
-            return self.upper_body.execute(name, arguments, cancel)
-        if name == "robot_action" and set(arguments) == {"action"} and isinstance(arguments["action"], str):
-            if arguments["action"] not in ACTION_NAMES:
-                return "That TonyPi action is not available."
-            if not self.connected:
-                connection = self.tools.connect_tonypi()
-                if not self.connected:
-                    return connection
-            return self.tools.robot_action(arguments["action"], cancel=cancel)
-        handlers = {
-            "connect_tonypi": self.tools.connect_tonypi,
-            "disconnect_tonypi": self.tools.disconnect_tonypi,
-            "tonypi_status": self.tools.robot_status,
-        }
-        if name in handlers and not arguments:
-            return handlers[name]()
-        return "That command is not available."
+        if name == "tonypi_call_tool":
+            if not Draft202012Validator(self.tool_schemas[0]["parameters"]).is_valid(arguments):
+                return ToolFailure("Invalid TonyPi operation.")
+            name, arguments = arguments["tool_name"], arguments["arguments"]
+        schema = self.operations.get(name)
+        if not schema or not Draft202012Validator(schema["parameters"]).is_valid(arguments):
+            return ToolFailure("Unknown TonyPi tool or invalid arguments.")
+        result = self.tools.call(name, arguments, cancel)
+        if (name in {"do_action", "balanced_move", "move_head", "center_head",
+                     "look_around", "stop_balanced_move"}
+                and not isinstance(result, ToolFailure) and not cancel.is_set()):
+            self.action_results.append({
+                "tool": name, "arguments": arguments,
+                "result": getattr(result, "text", result),
+                "simulated": self.tools.dry_run,
+            })
+        return result
 
 
 def create_skill(settings: dict[str, str], *, dry_run: bool) -> TonyPiSkill:
-    upper_body = None
-    if settings.get("TONYPI_MCP_ENABLED", "1") == "1":
-        upper_body = TonyPiUpperBody.from_settings(settings, dry_run=dry_run)
-    return TonyPiSkill(
-        settings.get("TONYPI_HOST", "192.168.1.9"), dry_run=dry_run,
-        password=settings.get("TONYPI_SSH_PASSWORD"),
-        head_hand_port=int(settings.get("TONYPI_HH_PORT", "8084")),
-        upper_body=upper_body,
-        target_settings=TargetSettings.from_settings(settings),
-    )
+    base_url = settings.get("TONYPI_URL", "")
+    if not base_url:
+        host = settings.get("TONYPI_HOST", "192.168.1.7")
+        base_url = f"http://{host}:8085"
+    return TonyPiSkill(base_url, dry_run=dry_run)

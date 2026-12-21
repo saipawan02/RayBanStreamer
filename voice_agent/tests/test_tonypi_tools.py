@@ -1,143 +1,90 @@
-"""TonyPi SSH session and service startup behavior."""
-
+"""Check the balance-service boundary without moving hardware."""
+import base64
 import unittest
-from urllib.error import HTTPError
-from unittest.mock import Mock, call, patch
+from threading import Event
+from unittest.mock import patch
 
-from skills.tonypi.tools import (
-    CONNECTION_CHECK_SECONDS, FORWARD_STEP_SECONDS, STAND_SECONDS, START_COMMAND,
-    START_HEAD_HAND_COMMAND, RESTART_STREAM_COMMAND, TURN_SECONDS, TonyPiTools,
-)
+from skills.tonypi.skill import TonyPiSkill
+from workflow import ToolFailure, ToolFramesResult
 
 
-class TonyPiConnectionTests(unittest.TestCase):
+def reply(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+class BalanceTests(unittest.TestCase):
     def setUp(self):
-        self.tools = TonyPiTools("192.168.1.9")
-        self.ssh = Mock()
-        self.ssh.exec_command.return_value = (None, Mock(channel=Mock()), None)
+        self.robot = TonyPiSkill("192.0.2.1", dry_run=True)
+        self.robot.tools.dry_run = False
+        rpc = patch.object(self.robot.tools, "_rpc")
+        self.rpc = rpc.start()
+        self.addCleanup(rpc.stop)
 
-    def test_connect_starts_both_services_and_disconnect_closes_ssh(self):
-        with patch.object(self.tools, "_open_ssh", side_effect=lambda: setattr(self.tools, "ssh", self.ssh)), \
-             patch.object(self.tools, "_action_available", side_effect=[False, True]), \
-             patch.object(self.tools, "_head_hand_available", side_effect=[False, True]), \
-             patch.object(self.tools, "_send_action") as send:
-            self.assertEqual(self.tools.connect_tonypi(), "Connected to TonyPi.")
-            self.ssh.exec_command.assert_has_calls([
-                call(START_COMMAND, timeout=12),
-                call(START_HEAD_HAND_COMMAND, timeout=12),
-            ])
-            self.assertTrue(self.tools.connected)
-            self.assertIsNotNone(self.tools.last_connection_check)
-            self.assertEqual(self.tools.disconnect_tonypi(), "Disconnected from TonyPi.")
-            send.assert_called_once_with("stand")
-            self.ssh.close.assert_called_once()
-            self.assertFalse(self.tools.connected)
-            self.assertIsNone(self.tools.last_connection_check)
+    def test_removed_and_invalid_calls_never_reach_robot(self):
+        for name, args in [("robot_action", {"action": "wave"}), ("connect_tonypi", {}),
+                           ("move_head", {"pan": 0, "tilt": 1500}), ("look_around", {"span": 900})]:
+            self.assertIsInstance(self.robot.execute(name, args), ToolFailure)
+        self.rpc.assert_not_called()
 
-    def test_failed_service_start_closes_ssh_and_keeps_robot_disconnected(self):
-        with patch.object(self.tools, "_open_ssh", side_effect=lambda: setattr(self.tools, "ssh", self.ssh)), \
-             patch.object(self.tools, "_action_available", return_value=False), \
-             patch.object(self.tools, "_head_hand_available", return_value=True), \
-             patch.object(self.tools, "_start_service", return_value=False):
-            self.assertIn("did not start", self.tools.connect_tonypi())
-        self.ssh.close.assert_called_once()
-        self.assertFalse(self.tools.connected)
+    def test_busy_robot_never_queues_movement(self):
+        self.rpc.return_value = reply('{"state":"running","phase":"walk"}')
+        self.assertIsInstance(self.robot.execute("do_action", {"name": "wave"}), ToolFailure)
+        self.assertEqual(self.rpc.call_count, 1)
 
-    def test_cached_connection_is_rechecked_only_after_fifteen_minutes(self):
-        self.tools.connected = True
-        self.tools.last_connection_check = 100.0
-        with patch("skills.tonypi.tools.time.monotonic", return_value=100.0 + CONNECTION_CHECK_SECONDS - 1), \
-             patch.object(self.tools, "_action_available") as action, \
-             patch.object(self.tools, "_head_hand_available") as head_hand:
-            self.assertEqual(self.tools.connect_tonypi(), "TonyPi is already connected.")
-            action.assert_not_called()
-            head_hand.assert_not_called()
-        with patch("skills.tonypi.tools.time.monotonic", return_value=100.0 + CONNECTION_CHECK_SECONDS), \
-             patch.object(self.tools, "_action_available", return_value=True) as action, \
-             patch.object(self.tools, "_head_hand_available", return_value=True) as head_hand, \
-             patch.object(self.tools, "_open_ssh") as open_ssh:
-            self.assertEqual(self.tools.connect_tonypi(), "TonyPi is already connected.")
-            action.assert_called_once_with()
-            head_hand.assert_called_once_with()
-            open_ssh.assert_not_called()
-        self.assertEqual(self.tools.last_connection_check, 100.0 + CONNECTION_CHECK_SECONDS)
+    def test_one_wrapper_call_checks_before_and_after_motion(self):
+        ready = reply('{"state":"running","phase":"balance"}')
+        self.rpc.side_effect = [ready, reply('{"ok":true,"job":{"state":"done"}}'), ready]
+        result = self.robot.execute("tonypi_call_tool", {
+            "tool_name": "do_action", "arguments": {"name": "wave"},
+        })
+        self.assertNotIsInstance(result, ToolFailure)
+        self.assertIn("Follow-up status", result)
+        self.assertEqual([call.args[1]["name"] for call in self.rpc.call_args_list],
+                         ["balance_status", "do_action", "balance_status"])
 
-    def test_stale_failed_head_hand_check_restarts_service_and_updates_state(self):
-        self.tools.connected = True
-        self.tools.last_connection_check = 100.0
-        self.tools.ssh = self.ssh
-        with patch("skills.tonypi.tools.time.monotonic", return_value=100.0 + CONNECTION_CHECK_SECONDS), \
-             patch.object(self.tools, "_action_available", return_value=True), \
-             patch.object(self.tools, "_head_hand_available", side_effect=[False, True]), \
-             patch.object(self.tools, "_open_ssh", side_effect=lambda: setattr(self.tools, "ssh", self.ssh)):
-            self.assertEqual(self.tools.connect_tonypi(), "Connected to TonyPi.")
-        self.ssh.close.assert_called_once_with()
-        self.assertTrue(self.tools.connected)
-        self.assertEqual(self.tools.last_connection_check, 100.0 + CONNECTION_CHECK_SECONDS)
+    def test_pending_job_and_lost_status_never_confirm_motion(self):
+        ready = reply('{"state":"running","phase":"balance"}')
+        for replies in ([ready, reply('{"ok":true,"job":{"state":"queued"}}')],
+                        [ready, reply('{"ok":true,"job":{"state":"done"}}'), TimeoutError()]):
+            self.rpc.side_effect = replies
+            self.robot.begin_workflow()
+            result = self.robot.execute("tonypi_call_tool", {
+                "tool_name": "do_action", "arguments": {"name": "wave"},
+            })
+            self.assertIsInstance(result, ToolFailure)
+            self.assertEqual(self.robot.action_results, [])
 
-    def test_failed_recovery_clears_cached_connection(self):
-        self.tools.connected = True
-        self.tools.last_connection_check = 100.0
-        self.tools.ssh = self.ssh
-        with patch("skills.tonypi.tools.time.monotonic", return_value=100.0 + CONNECTION_CHECK_SECONDS), \
-             patch.object(self.tools, "_action_available", return_value=True), \
-             patch.object(self.tools, "_head_hand_available", return_value=False), \
-             patch.object(self.tools, "_open_ssh", side_effect=lambda: setattr(self.tools, "ssh", self.ssh)), \
-             patch.object(self.tools, "_start_service", return_value=False):
-            self.assertIn("head and hand service did not start", self.tools.connect_tonypi())
-        self.assertFalse(self.tools.connected)
-        self.assertIsNone(self.tools.last_connection_check)
+    def test_invalid_nested_arguments_and_async_motion_are_rejected(self):
+        for args in ({"direction": "forward", "steps": 100}, {"direction": "forward", "wait": False}):
+            self.assertIsInstance(self.robot.execute("tonypi_call_tool", {
+                "tool_name": "balanced_move", "arguments": args,
+            }), ToolFailure)
+        self.rpc.assert_not_called()
 
-    def test_http_checks_require_expected_responses(self):
-        with patch("skills.tonypi.tools.urlopen", side_effect=HTTPError(
-            "http://192.168.1.9:8082/", 404, "Not Found", {}, None,
-        )) as request:
-            self.assertTrue(self.tools._action_available())
-            request.assert_called_once_with("http://192.168.1.9:8082/", timeout=2)
-        response = Mock(status=200)
-        with patch("skills.tonypi.tools.urlopen") as request:
-            request.return_value.__enter__.return_value = response
-            self.assertTrue(self.tools._head_hand_available())
-            request.assert_called_once_with("http://192.168.1.9:8084/status", timeout=2)
+    def test_steps_pass_through_and_fall_halts_workflow(self):
+        self.rpc.side_effect = [reply('{"state":"running","phase":"balance"}'),
+                                reply('{"state":"fall"}')]
+        args = {"direction": "forward", "steps": 6}
+        self.assertIsInstance(self.robot.execute("balanced_move", args), ToolFailure)
+        self.assertEqual(self.rpc.call_args.args[1], {"name": "balanced_move", "arguments": args})
 
-    def test_failed_camera_stream_restarts_launcher_and_reconnects(self):
-        with patch.object(self.tools, "_open_ssh", side_effect=lambda: setattr(self.tools, "ssh", self.ssh)), \
-             patch.object(self.tools, "_action_available", return_value=True), \
-             patch.object(self.tools, "_camera_available", return_value=True), \
-             patch.object(self.tools, "_head_hand_available", return_value=True):
-            self.assertTrue(self.tools.recover_camera_stream())
-        self.ssh.exec_command.assert_called_once_with(RESTART_STREAM_COMMAND, timeout=12)
-        self.assertTrue(self.tools.connected)
-        self.assertIsNotNone(self.tools.last_connection_check)
+    def test_stop_bypasses_balance_check(self):
+        self.rpc.return_value = reply("Stopping")
+        self.assertEqual(self.robot.emergency_stop(), "Stopping")
+        self.assertEqual(self.rpc.call_count, 1)
+        self.assertEqual(self.rpc.call_args.args[1]["name"], "stop_balanced_move")
 
-    def test_ssh_login_uses_local_credential_and_known_host(self):
-        with patch("skills.tonypi.tools.paramiko.SSHClient", return_value=self.ssh), \
-             patch.dict("os.environ", {"TONYPI_SSH_PASSWORD": "test-password"}):
-            self.tools._open_ssh()
-        self.ssh.load_system_host_keys.assert_called_once_with()
-        self.ssh.connect.assert_called_once_with(
-            "192.168.1.9", username="pi", password="test-password",
-            timeout=5, auth_timeout=5, banner_timeout=5,
-        )
-        self.tools._close_ssh()
-        self.ssh.close.assert_called_once()
+    def test_cancel_before_dispatch(self):
+        cancel = Event()
+        cancel.set()
+        self.assertIsInstance(self.robot.execute_step("center_head", {}, cancel), ToolFailure)
+        self.rpc.assert_not_called()
 
-
-    def test_discrete_turn_and_forward_step_allow_controller_to_finish(self):
-        self.tools.connected = True
-        cancel = Mock()
-        cancel.is_set.return_value = False
-        sequence = Mock()
-        sequence.attach_mock(cancel.wait, "wait")
-        with patch.object(self.tools, "_send_action", sequence.send):
-            self.tools.robot_action("turn_left", cancel=cancel)
-            self.tools.robot_action("forward_step", cancel=cancel)
-        self.assertEqual(sequence.mock_calls, [
-            call.send("turn_left"), call.wait(TURN_SECONDS),
-            call.send("stand"), call.wait(STAND_SECONDS),
-            call.send("forward_step"), call.wait(FORWARD_STEP_SECONDS),
-        ])
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_sweep_returns_images(self):
+        image = {"type": "image", "data": base64.b64encode(b"\xff\xd8jpeg").decode()}
+        self.rpc.side_effect = [reply('{"state":"running","phase":"balance"}'),
+                                {"content": [image, image]},
+                                reply('{"state":"running","phase":"balance"}')]
+        result = self.robot.execute("look_around", {"stops": 2})
+        self.assertIsInstance(result, ToolFramesResult)
+        self.assertEqual(len(result.frames), 2)
