@@ -19,6 +19,7 @@ import android.media.audiofx.LoudnessEnhancer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
@@ -110,6 +111,10 @@ class MainActivity : AppCompatActivity() {
     private val backendEnhancers = mutableMapOf<String, LoudnessEnhancer>()
     private val backendPlaybackTimeouts = mutableMapOf<String, Runnable>()
     private val backendMessageLengths = mutableMapOf<String, Int>()
+    private val backendDirectSpeech = mutableMapOf<String, String>()
+    private val backendReplyReceivedAt = mutableMapOf<String, Long>()
+    private val backendFirstAudioLogged = mutableSetOf<String>()
+    private val backendFirstWordLogged = mutableSetOf<String>()
     private val backendPhoneRequests = mutableSetOf<String>()
     private val backendScoRequests = mutableSetOf<String>()
     private val backendWaitingForSco = mutableMapOf<String, Runnable>()
@@ -214,7 +219,25 @@ class MainActivity : AppCompatActivity() {
         feedbackSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String) {
                 if (utteranceId == "warmup" || utteranceId.startsWith("backend:")) {
-                    Log.i("BackendSpeech", "Synthesis started for $utteranceId")
+                    Log.i("BackendSpeech", "TTS started for $utteranceId")
+                }
+            }
+            override fun onAudioAvailable(utteranceId: String, audio: ByteArray) {
+                if (!utteranceId.startsWith("backend:")) return
+                val id = utteranceId.removePrefix("backend:")
+                runOnUiThread {
+                    if (id in backendReplyReceivedAt && backendFirstAudioLogged.add(id)) {
+                        logBackendSpeechElapsed(id, "First TTS audio chunk")
+                    }
+                }
+            }
+            override fun onRangeStart(utteranceId: String, start: Int, end: Int, frame: Int) {
+                if (!utteranceId.startsWith("backend:") || start != 0) return
+                val id = utteranceId.removePrefix("backend:")
+                runOnUiThread {
+                    if (id in backendReplyReceivedAt && backendFirstWordLogged.add(id)) {
+                        logBackendSpeechElapsed(id, "First word playback callback")
+                    }
                 }
             }
             override fun onDone(utteranceId: String) {
@@ -224,10 +247,15 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 if (utteranceId.startsWith("backend:")) {
-                    Log.i("BackendSpeech", "Synthesis completed")
                     runOnUiThread {
                         val id = utteranceId.removePrefix("backend:")
-                        if (id in backendPhoneRequests) playBackendSpeech(id) else playWhenScoReady(id)
+                        if (id in backendDirectSpeech) {
+                            logBackendSpeechElapsed(id, "Direct playback completed")
+                            finishBackendSpeech(id, true)
+                        } else if (id in backendPhoneRequests) {
+                            logBackendSpeechElapsed(id, "File synthesis completed")
+                            playBackendSpeech(id)
+                        }
                     }
                 }
             }
@@ -248,6 +276,8 @@ class MainActivity : AppCompatActivity() {
         }
         cameraManager.onSpeakRequest = { id, text ->
             runOnUiThread {
+                backendReplyReceivedAt[id] = SystemClock.elapsedRealtime()
+                Log.i("BackendSpeech", "Reply received id=$id length=${text.length}")
                 if (::agentReplyText.isInitialized) agentReplyText.text = text
                 val audioManager = getSystemService(AudioManager::class.java)
                 val bluetoothOutput = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
@@ -257,7 +287,7 @@ class MainActivity : AppCompatActivity() {
                 val playOnPhone = backendSpeechOnPhone
                 if (!feedbackSpeechReady || (!playOnPhone && !bluetoothOutput)) {
                     backendSpeechStatus.text = "Backend speech unavailable: output or TTS missing"
-                    cameraManager.reportSpeakResult(id, "failed")
+                    finishBackendSpeech(id, false)
                 } else {
                     if (playOnPhone) backendPhoneRequests.add(id)
                     if (!playOnPhone && cameraManager.isCameraStreaming) {
@@ -281,13 +311,16 @@ class MainActivity : AppCompatActivity() {
                             return@runOnUiThread
                         }
                     }
-                    backendMessageLengths[id] = text.length
-                    val result = feedbackSpeech?.synthesizeToFile(
-                        text, Bundle.EMPTY, backendSpeechFile(id), "backend:$id"
-                    )
-                    backendSpeechStatus.text = "Preparing backend message"
-                    if (result != TextToSpeech.SUCCESS) {
-                        finishBackendSpeech(id, false)
+                    if (playOnPhone) {
+                        backendMessageLengths[id] = text.length
+                        val result = feedbackSpeech?.synthesizeToFile(
+                            text, Bundle.EMPTY, backendSpeechFile(id), "backend:$id"
+                        )
+                        backendSpeechStatus.text = "Preparing backend message"
+                        if (result != TextToSpeech.SUCCESS) finishBackendSpeech(id, false)
+                    } else {
+                        backendDirectSpeech[id] = text
+                        playWhenScoReady(id)
                     }
                 }
             }
@@ -706,6 +739,10 @@ class MainActivity : AppCompatActivity() {
         backendPlayers.clear()
         backendEnhancers.values.forEach { it.release() }
         backendEnhancers.clear()
+        backendDirectSpeech.clear()
+        backendReplyReceivedAt.clear()
+        backendFirstAudioLogged.clear()
+        backendFirstWordLogged.clear()
         if (backendPreviousAudioMode != null) {
             restoreBackendAudioRoute()
         }
@@ -726,13 +763,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val fallback = Runnable {
-            if (backendWaitingForSco.remove(id) != null) playBackendSpeech(id)
+            if (backendWaitingForSco.remove(id) != null) {
+                Log.e("BackendSpeech", "Glasses call audio did not connect in time")
+                finishBackendSpeech(id, false)
+            }
         }
         backendWaitingForSco[id] = fallback
         backendHandler.postDelayed(fallback, 1_500)
     }
 
     private fun playBackendSpeech(id: String) {
+        if (id in backendDirectSpeech) {
+            playDirectBackendSpeech(id)
+            return
+        }
         val audioManager = getSystemService(AudioManager::class.java)
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         val usePhone = id in backendPhoneRequests
@@ -805,7 +849,56 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun playDirectBackendSpeech(id: String) {
+        val text = backendDirectSpeech[id] ?: return
+        val audioManager = getSystemService(AudioManager::class.java)
+        val useSco = id in backendScoRequests
+        val outputType = if (useSco) AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            else AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        if (audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none { it.type == outputType }) {
+            Log.e("BackendSpeech", "Requested glasses output is unavailable: $outputType")
+            finishBackendSpeech(id, false)
+            return
+        }
+        val attributes = AudioAttributes.Builder()
+            .setUsage(if (useSco) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val configured = feedbackSpeech?.setAudioAttributes(attributes)
+        val queued = if (configured == TextToSpeech.SUCCESS) {
+            feedbackSpeech?.speak(text, TextToSpeech.QUEUE_ADD, null, "backend:$id")
+        } else null
+        if (queued != TextToSpeech.SUCCESS) {
+            Log.e("BackendSpeech", "Could not queue direct TTS: configured=$configured queued=$queued")
+            finishBackendSpeech(id, false)
+            return
+        }
+        logBackendSpeechElapsed(id, "Direct speech queued output=$outputType sco=$backendScoConnected")
+        backendSpeechStatus.text = "Speaking backend message on glasses"
+        val timeout = Runnable {
+            if (id in backendDirectSpeech) {
+                Log.w("BackendSpeech", "Direct TTS playback timed out")
+                feedbackSpeech?.stop()
+                finishBackendSpeech(id, false)
+            }
+        }
+        backendPlaybackTimeouts[id] = timeout
+        val durationMs = text.length.toLong() * 100
+        backendHandler.postDelayed(timeout, durationMs.coerceIn(12_000, 35_000))
+    }
+
+    private fun logBackendSpeechElapsed(id: String, milestone: String) {
+        val startedAt = backendReplyReceivedAt[id] ?: return
+        Log.i("BackendSpeech", "$milestone id=$id elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
+    }
+
     private fun finishBackendSpeech(id: String, played: Boolean) {
+        if (id !in backendReplyReceivedAt) return
+        logBackendSpeechElapsed(id, if (played) "Playback finished" else "Playback failed")
+        backendReplyReceivedAt.remove(id)
+        backendDirectSpeech.remove(id)
+        backendFirstAudioLogged.remove(id)
+        backendFirstWordLogged.remove(id)
         backendWaitingForSco.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendPlaybackTimeouts.remove(id)?.let { backendHandler.removeCallbacks(it) }
         backendMessageLengths.remove(id)
