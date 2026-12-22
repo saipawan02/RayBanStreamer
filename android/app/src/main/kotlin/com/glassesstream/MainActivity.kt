@@ -44,8 +44,6 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.async
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
@@ -90,7 +88,6 @@ class MainActivity : AppCompatActivity() {
     private var transcriptMode = true
     private var sdkInitialized = false
     private var listenRequested = false
-    private var wakePhotoJob: Deferred<ByteArray?>? = null
     private lateinit var wakePreview: TextureView
     private var wakePreviewSurface: Surface? = null
 
@@ -356,33 +353,19 @@ class MainActivity : AppCompatActivity() {
                     android.util.Log.i("GlassesTranscript", "source=dat final=$isFinal text=$transcript")
                     transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
                     val activated = com.glassesstream.uplink.TranscriptGate.activatedText(transcript)
-                    if (!isFinal && activated != null && wakePhotoJob == null) {
-                        wakePhotoJob = lifecycleScope.async { captureWakeFrame() }
-                    }
                     // Transcript mode keeps DAT as the command source even during media upload.
                     // Audio mode leaves command transcription to the laptop.
                     if (isFinal && activated != null && cameraManager.isVoiceUploading &&
                         !transcriptMode) {
-                        wakePhotoJob?.cancel()
-                        wakePhotoJob = null
                     } else if (isFinal && activated != null &&
                         !localStreamCommand(commandClassifier.classify(transcript))) {
-                        val pendingPhoto = wakePhotoJob
-                        wakePhotoJob = null
                         lifecycleScope.launch {
-                            val photoJob = pendingPhoto ?: lifecycleScope.async {
-                                captureWakeFrame()
-                            }
-                            val frame = withTimeoutOrNull(4_000) { photoJob.await() }
-                            if (!photoJob.isCompleted) photoJob.cancel()
+                            val host = settingsManager.settingsFlow.first().serverHost
+                            val id = transcriptUplink.send(host, transcript) ?: return@launch
+                            val frame = withTimeoutOrNull(4_000) { captureWakeFrame() }
                             Log.i("WakePhoto", "Wake frame bytes=${frame?.size ?: 0}")
-                            transcriptUplink.send(
-                                settingsManager.settingsFlow.first().serverHost, transcript, frame
-                            )
+                            if (frame != null) transcriptUplink.sendFrame(host, id, frame)
                         }
-                    } else if (isFinal) {
-                        wakePhotoJob?.cancel()
-                        wakePhotoJob = null
                     }
                 }
             },

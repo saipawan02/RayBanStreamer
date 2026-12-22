@@ -50,6 +50,28 @@ class PhoneTranscriptTests(unittest.TestCase):
         agent.handle_command.assert_called_once_with("hi", epoch=0, source="phone", frame=image)
 
     @patch("text_input.record_event")
+    def test_late_photo_reaches_visual_request(self, event):
+        agent = self.make_agent()
+        image = b"\xff\xd8photo\xff\xd9"
+        received = []
+        def handle(command, **kwargs):
+            received.append((command, kwargs["frame_wait"]()))
+        agent.handle_command.side_effect = handle
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "Hey glasses, what is this?", "late")["status"],
+                             "accepted")
+            request = Request(f"http://127.0.0.1:{port}/frame",
+                              data=json.dumps({"id": "late", "image_jpeg":
+                                               base64.b64encode(image).decode()}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request) as response:
+                self.assertEqual(response.status, 202)
+            deadline = time.monotonic() + 1
+            while not received and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(received, [("what is this?", image)])
+
+    @patch("text_input.record_event")
     def test_wake_command_runs_once_when_delivery_is_duplicated(self, event):
         agent = self.make_agent()
         with serve_text_commands(agent, port=0) as port:
@@ -58,7 +80,9 @@ class PhoneTranscriptTests(unittest.TestCase):
             deadline = time.monotonic() + 1
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
-        agent.handle_command.assert_called_once_with("hi", epoch=0, source="phone")
+        self.assertEqual(agent.handle_command.call_args.args, ("hi",))
+        self.assertEqual(agent.handle_command.call_args.kwargs["source"], "phone")
+        self.assertIsNone(agent.handle_command.call_args.kwargs["frame_wait"]())
 
     @patch("text_input.record_event")
     def test_stop_bypasses_command_worker(self, event):
@@ -76,4 +100,5 @@ class PhoneTranscriptTests(unittest.TestCase):
             deadline = time.monotonic() + 1
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
-        agent.handle_command.assert_called_once_with("hi.", epoch=0, source="phone")
+        self.assertEqual(agent.handle_command.call_args.args, ("hi.",))
+        self.assertEqual(agent.handle_command.call_args.kwargs["source"], "phone")

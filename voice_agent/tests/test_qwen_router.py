@@ -64,3 +64,22 @@ class QwenLazyRoutingTests(unittest.TestCase):
         self.assertEqual(result, {"answer": "Thanks for correcting me. That's TonyPi."})
         final_payload = complete.call_args_list[1].args[0]
         self.assertEqual(len(final_payload["tools"]), 2)
+
+    def test_conversation_does_not_wait_for_photo(self):
+        with patch.object(self.router, "_complete", return_value={
+            "content": '{"scope":"conversation","answer":"Hello"}'
+        }), patch.object(self.router, "_model_image", side_effect=lambda image: image):
+            result = self.router.route("hi", self.skills, connected=None, frame=None,
+                                       frame_wait=lambda: self.fail("photo was requested"))
+        self.assertEqual(result, {"answer": "Hello"})
+
+    def test_visual_request_waits_for_photo_after_scope(self):
+        photo = b"\xff\xd8photo\xff\xd9"
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"glasses_view"}'},
+            {"content": "I see a robot."},
+        ]) as complete, patch.object(self.router, "_model_image", side_effect=lambda image: image):
+            result = self.router.route("what do you see", self.skills, connected=None,
+                                       frame=None, frame_wait=lambda: photo)
+        self.assertEqual(result, {"answer": "I see a robot."})
+        self.assertIn("image_url", str(complete.call_args_list[1].args[0]))

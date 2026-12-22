@@ -453,6 +453,7 @@ class QwenRouter(GeminiRouter):
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
         recent_turns: tuple[tuple[str, str], ...] = (),
+        frame_wait=None,
     ) -> dict | None:
         all_skills = skills
         model_frame = self._model_image(frame)
@@ -460,7 +461,8 @@ class QwenRouter(GeminiRouter):
         scope_answer = ""
         if not history and len(skills) > 1:
             scope, scope_answer = self._select_scope(
-                command, skills, model_frame, glasses_available, timeout)
+                command, skills, None if frame_wait else model_frame,
+                glasses_available, timeout)
             if scope == "conversation":
                 if scope_answer:
                     return {"answer": scope_answer}
@@ -469,6 +471,10 @@ class QwenRouter(GeminiRouter):
                 skills = []
             elif scope != "all":
                 skills = [skill for skill in skills if skill.identifier == scope]
+            if frame_wait and (scope == "glasses_view" or
+                               (scope != "conversation" and glasses_available and
+                                not named_visual_targets(command, all_skills))):
+                model_frame = self._model_image(frame_wait())
         elif history and len(skills) > 1:
             previous_calls = [item for item in history if item.get("type") == "function_call"]
             last_call = previous_calls[-1] if previous_calls else None
@@ -749,6 +755,7 @@ class VoiceAgent:
     def _dispatch(
         self, command: str, command_text: str, cancel: threading.Event, *, from_glasses: bool,
         frame: bytes | None = None,
+        frame_wait=None,
     ) -> str:
         for skill in self.skills:
             begin_workflow = getattr(skill, "begin_workflow", None)
@@ -756,12 +763,20 @@ class VoiceAgent:
                 begin_workflow()
         recent_turns = tuple(self.recent_turns)
         identified_target: dict[str, str | None] = {"name": None}
+        selected_frame: bytes | None = None
+        def await_frame():
+            nonlocal selected_frame
+            selected_frame = frame_wait() if frame_wait is not None else None
+            return selected_frame
         def emit(kind: str, data: dict) -> None:
             if kind == "workflow_started":
                 self._trace_run_id = data["run_id"]
             record_event(kind, trace_value({**data, "run_id": data.get("run_id", self._trace_run_id)}))
 
         def decide(view, history, timeout):
+            route_options = {"frame_wait": await_frame} if (
+                isinstance(self.router, QwenRouter) and not history and frame_wait is not None
+            ) else {}
             decision = self.router.route(
                 command_text, self.skills, connected=self._connected_device(), frame=view,
                 history=history, timeout=timeout,
@@ -769,6 +784,7 @@ class VoiceAgent:
                              and time.monotonic() - self.recent_view_at < RECENT_VIEW_SECONDS else None),
                 glasses_available=from_glasses and self.session_id is not None,
                 recent_turns=recent_turns,
+                **route_options,
             )
             if decision and decision.get("answer") and not decision.get("calls"):
                 for skill in self.skills:
@@ -784,7 +800,7 @@ class VoiceAgent:
             ),
             decide=decide,
             execute=lambda decision, view: self._apply_decision(
-                decision, view, command_text, cancel, from_glasses=from_glasses,
+                decision, view or selected_frame, command_text, cancel, from_glasses=from_glasses,
                 identified_target=identified_target,
             ),
         )
@@ -988,6 +1004,7 @@ class VoiceAgent:
         self, command_text: str, *, epoch: int,
         source: Literal["voice", "phone", "text"] = "voice",
         frame: bytes | None = None,
+        frame_wait=None,
     ) -> str | None:
         command = normalize(command_text)
         if not command:
@@ -1012,7 +1029,7 @@ class VoiceAgent:
         started = time.monotonic()
         try:
             message = self._dispatch(command, command_text, cancel, from_glasses=from_glasses,
-                                     frame=frame)
+                                     frame=frame, frame_wait=frame_wait)
         except GeminiError as error:
             message = str(error)
             record_event("agent_error", {"stage": "gemini", "message": message})

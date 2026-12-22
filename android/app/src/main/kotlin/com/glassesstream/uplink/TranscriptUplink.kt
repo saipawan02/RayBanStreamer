@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 
 /** Ordered, bounded delivery of final DAT transcripts. Never retry device commands. */
 class TranscriptUplink(
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val onStatus: (String) -> Unit,
     private val onDelivered: () -> Unit = {},
 ) {
@@ -73,19 +73,39 @@ class TranscriptUplink(
         }
     }
 
-    fun send(host: String, text: String, jpeg: ByteArray? = null) {
-        if (!enabled || text.isBlank()) return
+    fun send(host: String, text: String, jpeg: ByteArray? = null): String? {
+        if (!enabled || text.isBlank()) return null
         val activated = TranscriptGate.activatedText(text)
         if (activated == null) {
             onStatus("Waiting for Hey Glasses; transcript stays on phone")
-            return
+            return null
         }
+        val id = UUID.randomUUID().toString()
         if (host.isBlank()) {
             onStatus("Configure the server host before uploading transcripts")
-        } else if (pending.trySend(Pending(host, activated, jpeg, UUID.randomUUID().toString(),
+            return null
+        } else if (pending.trySend(Pending(host, activated, jpeg, id,
                        generation, clocks.elapsedRealtimeNanos())).isFailure) {
             Log.w("TranscriptUplink", "Transcript upload queue full")
             onStatus("Transcript upload queue full")
+            return null
+        }
+        return id
+    }
+
+    fun sendFrame(host: String, id: String, jpeg: ByteArray) {
+        if (!enabled || host.isBlank() || jpeg.size > 180_000) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val scheme = if (host.contains(".trycloudflare.com")) "https" else "http"
+                val body = JSONObject().put("id", id)
+                    .put("image_jpeg", Base64.encodeToString(jpeg, Base64.NO_WRAP)).toString()
+                val request = Request.Builder().url("$scheme://$host:8090/api/agent/frame")
+                    .post(body.toRequestBody("application/json".toMediaType())).build()
+                client.newCall(request).execute().close()
+            } catch (error: Exception) {
+                Log.w("TranscriptUplink", "Wake frame id=$id upload failed", error)
+            }
         }
     }
 }

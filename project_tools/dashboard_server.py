@@ -94,7 +94,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.serve_static()
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
-        if self.path in ("/api/agent/command", "/api/agent/transcript"):
+        if self.path in ("/api/agent/command", "/api/agent/transcript", "/api/agent/frame"):
             self.send_agent_command()
             return
         if self.path.startswith("/api/services/"):
@@ -116,12 +116,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             size = 0
-        limit = 256_000 if self.path.endswith('/transcript') else 8192
+        limit = 256_000 if self.path.endswith(('/transcript', '/frame')) else 8192
         if not 0 < size <= limit:
             self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
             return
         request = Request(
-            f"{AGENT_URL}/{'transcript' if self.path.endswith('/transcript') else 'command'}",
+            f"{AGENT_URL}/{self.path.rsplit('/', 1)[-1]}",
             data=self.rfile.read(size), method="POST",
             headers={"Content-Type": "application/json"},
         )

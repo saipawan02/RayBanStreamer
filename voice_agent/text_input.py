@@ -11,7 +11,7 @@ import time
 import re
 from collections import deque
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 from agent import VoiceAgent, WAKE, STOP_COMMANDS, normalize, record_event
 
@@ -35,6 +35,7 @@ def read_events(limit: int = 1000) -> list[dict]:
 def serve_text_commands(agent: VoiceAgent, port: int = 8093):
     transcripts = queue.Queue(maxsize=8)
     seen = deque(maxlen=256)
+    pending_frames: dict[str, tuple[Event, list[bytes]]] = {}
     from threading import Lock
     ingress_lock = Lock()
 
@@ -43,18 +44,31 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
             item = transcripts.get()
             if item is None:
                 return
-            command, epoch, received_at, frame = item
+            command, epoch, received_at, frame, identifier = item
             try:
                 if time.monotonic() - received_at > 8:
                     record_event("agent_error", {"stage": "phone_transcript", "message": "Expired queued utterance."})
                     continue
-                if frame is None:
+                if frame is None and identifier is not None:
+                    def wait_frame():
+                        with ingress_lock:
+                            pending = pending_frames.get(identifier)
+                        if pending is None:
+                            return None
+                        pending[0].wait(4)
+                        return pending[1][0] if pending[1] else None
+                    agent.handle_command(command, epoch=epoch, source="phone",
+                                         frame_wait=wait_frame)
+                elif frame is None:
                     agent.handle_command(command, epoch=epoch, source="phone")
                 else:
                     agent.handle_command(command, epoch=epoch, source="phone", frame=frame)
             except Exception as error:
                 record_event("agent_error", {"stage": "phone_transcript", "error": type(error).__name__})
             finally:
+                if identifier is not None:
+                    with ingress_lock:
+                        pending_frames.pop(identifier, None)
                 transcripts.task_done()
 
     Thread(target=dispatch_transcripts, name="phone-transcripts", daemon=True).start()
@@ -86,7 +100,7 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
             ]})
 
         def do_POST(self) -> None:
-            if self.path not in ("/command", "/transcript"):
+            if self.path not in ("/command", "/transcript", "/frame"):
                 self.send_error(404)
                 return
             if self.headers.get_content_type() != "application/json":
@@ -94,12 +108,31 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                limit = 256_000 if self.path == "/transcript" else 8192
+                limit = 256_000 if self.path in ("/transcript", "/frame") else 8192
                 if not 0 < length <= limit:
                     raise ValueError
                 body = json.loads(self.rfile.read(length))
             except (OSError, ValueError):
                 self.send_json({"error": "Enter a command of up to 1,500 characters."}, 400)
+                return
+            if self.path == "/frame":
+                identifier = body.get("id") if isinstance(body, dict) else None
+                encoded = body.get("image_jpeg") if isinstance(body, dict) else None
+                try:
+                    frame = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else b""
+                except (ValueError, base64.binascii.Error):
+                    frame = b""
+                if not isinstance(identifier, str) or not 1 <= len(identifier) <= 100 or \
+                        not frame.startswith(b"\xff\xd8") or len(frame) > 180_000:
+                    self.send_json({"error": "Invalid wake photo."}, 400)
+                    return
+                with ingress_lock:
+                    pending = pending_frames.get(identifier)
+                    if pending is not None:
+                        pending[1].append(frame)
+                        pending[0].set()
+                self.send_json({"status": "accepted" if pending else "expired"},
+                               202 if pending else 410)
                 return
             text = body.get("text") if isinstance(body, dict) else None
             if not isinstance(text, str) or not 0 < len(text.strip()) <= 1500:
@@ -145,8 +178,12 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                         agent.request_stop(background=True)
                     else:
                         try:
-                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic(), frame))
+                            if frame is None:
+                                pending_frames[identifier] = (Event(), [])
+                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic(),
+                                                     frame, identifier if frame is None else None))
                         except queue.Full:
+                            pending_frames.pop(identifier, None)
                             record_event("agent_error", {"stage": "phone_transcript", "message": "Command queue full."})
                             self.send_json({"error": "Command queue full."}, 429)
                             return
