@@ -47,7 +47,7 @@ class PhoneTranscriptTests(unittest.TestCase):
             deadline = time.monotonic() + 1
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
-        agent.handle_command.assert_called_once_with("hi", epoch=0, frame=image)
+        agent.handle_command.assert_called_once_with("hi", epoch=0, source="phone", frame=image)
 
     @patch("text_input.record_event")
     def test_wake_command_runs_once_when_delivery_is_duplicated(self, event):
@@ -58,7 +58,7 @@ class PhoneTranscriptTests(unittest.TestCase):
             deadline = time.monotonic() + 1
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
-        agent.handle_command.assert_called_once_with("hi", epoch=0)
+        agent.handle_command.assert_called_once_with("hi", epoch=0, source="phone")
 
     @patch("text_input.record_event")
     def test_stop_bypasses_command_worker(self, event):
@@ -76,4 +76,4 @@ class PhoneTranscriptTests(unittest.TestCase):
             deadline = time.monotonic() + 1
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
-        agent.handle_command.assert_called_once_with("hi.", epoch=0)
+        agent.handle_command.assert_called_once_with("hi.", epoch=0, source="phone")

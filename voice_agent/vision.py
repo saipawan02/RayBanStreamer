@@ -7,8 +7,11 @@ import threading
 import time
 from urllib.request import urlopen
 
-RELAY_URL = "http://localhost:8001"
 RTSP_URL = "rtsp://localhost:8554/glasses"
+
+
+def relay_url() -> str:
+    return os.environ.get("RELAY_URL", "http://192.168.1.32:8001").rstrip("/")
 
 
 class FrameCache:
@@ -28,7 +31,7 @@ class FrameCache:
     @staticmethod
     def _media_session() -> str | None:
         try:
-            with urlopen(f"{RELAY_URL}/control/media-sessions", timeout=2) as response:
+            with urlopen(f"{relay_url()}/control/media-sessions", timeout=2) as response:
                 sessions = json.load(response).get("sessions", [])
             return sessions[0] if len(sessions) == 1 else None
         except (OSError, ValueError):
@@ -100,7 +103,7 @@ class FrameCache:
 def capture_frame(session_id: str) -> bytes:
     """Read one live JPEG only when this is the sole media session."""
     try:
-        with urlopen(f"{RELAY_URL}/control/media-sessions", timeout=3) as response:
+        with urlopen(f"{relay_url()}/control/media-sessions", timeout=3) as response:
             sessions = json.load(response)["sessions"]
     except (OSError, ValueError, KeyError) as error:
         raise RuntimeError("Could not verify the camera session") from error

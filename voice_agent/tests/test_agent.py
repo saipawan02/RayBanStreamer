@@ -77,6 +77,12 @@ class FakeRouter:
 
 
 class AgentTests(unittest.TestCase):
+    def test_phone_command_enables_spoken_feedback(self):
+        with patch.object(self.agent, "_dispatch", return_value="Hello"), \
+                patch.object(self.agent, "_speak") as speak:
+            self.agent.handle_command("hello", epoch=self.agent.command_epoch, source="phone")
+        speak.assert_called_once_with("Hello", audio=True)
+
     def setUp(self):
         self.sessions = patch.object(module, "get_json", return_value={"sessions": ["session-one"]})
         self.sessions.start()
@@ -105,6 +111,14 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.skill.connected)
         self.assertEqual(self.captures, [])
         self.assertEqual(self.router.calls[-1], ("wave", "tonypi", b"jpeg frame"))
+
+    def test_phone_transcript_runs_without_a_relay_control_session(self):
+        with patch.object(module, "get_json", return_value={"sessions": []}), \
+                patch.object(self.agent, "_speak"):
+            reply = self.agent.handle_command(
+                "connect TonyPi", epoch=self.agent.command_epoch, source="phone"
+            )
+        self.assertIn("TonyPi is balancing", reply)
 
     def test_unclear_image_never_connects_or_moves(self):
         self.router.target = "none"

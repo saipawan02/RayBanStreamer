@@ -200,7 +200,12 @@ class CameraManager(
     }
 
     private fun startControl() {
-        if (controlUplink != null || settings.serverHost.isBlank() || settings.wsToken.isBlank()) return
+        if (controlUplink != null) return
+        if (settings.serverHost.isBlank() || settings.wsToken.isBlank()) {
+            onControlStatus?.invoke("Backend messages unavailable: configure laptop host and token")
+            Log.w(TAG, "Control uplink skipped: backend host or token is empty")
+            return
+        }
         controlUplink = ControlUplink(
             settings.serverHost, settings.wsToken, sessionId, coroutineScope,
             onSpeak = { id, text -> onSpeakRequest?.invoke(id, text) },
@@ -686,6 +691,13 @@ class CameraManager(
             _status.value = "❌ Start session first"
             Log.e(TAG, "No active session")
             return
+        }
+
+        // A session can already be STARTED when the state collector is attached
+        // after an app restart. Ensure the reply channel is created from the
+        // active streaming path as well as from the state callback.
+        if (currentSession.state.value == DeviceSessionState.STARTED) {
+            startControl()
         }
 
         if (stream != null || voiceOnly || startStreamingJob?.isActive == true) {

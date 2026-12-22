@@ -1,53 +1,66 @@
-"""Qwen chat completion translation for the shared skill workflow."""
-
-import io
-import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent import QwenRouter
 
 
-class QwenRouterTests(unittest.TestCase):
-    def test_previous_completed_turns_precede_current_command(self):
-        router = QwenRouter("http://localhost:8080/v1/chat/completions", "qwen-test")
-        response = {"choices": [{"message": {"content": "Follow-up answer."}}]}
-        with patch("agent.urlopen") as open_url:
-            open_url.return_value.__enter__.return_value = io.BytesIO(json.dumps(response).encode())
-            router.route("tell me more", [], connected=None, frame=None,
-                         recent_turns=(("last run", "It was busy."),))
-            payload = json.loads(open_url.call_args.args[0].data)
-        self.assertEqual([item["role"] for item in payload["messages"]],
-                         ["system", "user", "assistant", "user"])
-        self.assertEqual(payload["messages"][2]["content"], "It was busy.")
-
-    def test_tool_call_and_result_continue_in_chat_format(self):
-        skill = type("Skill", (), {
-            "identifier": "timer", "instructions": "Read the timer.",
-            "tool_schemas": [{"type": "function", "name": "read_timer",
-                              "description": "Read the timer", "parameters": {
-                                  "type": "object", "properties": {}}}],
-        })()
-        router = QwenRouter("http://localhost:8080/v1/chat/completions", "qwen-test")
-        responses = [
-            {"choices": [{"message": {"tool_calls": [{"id": "call-1", "type": "function",
-                "function": {"name": "read_timer", "arguments": "{}"}}]}}]},
-            {"choices": [{"message": {"content": "Five minutes remain."}}]},
-        ]
-        with patch("agent.urlopen") as open_url:
-            open_url.return_value.__enter__.side_effect = [
-                io.BytesIO(json.dumps(response).encode()) for response in responses]
-            first = router.route("time?", [skill], connected=None, frame=None, history=[])
-            history = [*first["history"], {"type": "function_result", "name": "read_timer",
-                "call_id": "call-1", "result": [{"type": "text", "text": "Five minutes"}]}]
-            second = router.route("time?", [skill], connected=None, frame=None, history=history)
-            payload = json.loads(open_url.call_args.args[0].data)
-        self.assertEqual(first["name"], "read_timer")
-        self.assertEqual(second["answer"], "Five minutes remain.")
-        self.assertEqual(payload["messages"][-2]["tool_calls"][0]["id"], "call-1")
-        self.assertEqual(payload["messages"][-1]["content"], "Five minutes")
-        self.assertFalse(payload["stream"])
+def skill(name, tool_name):
+    return SimpleNamespace(
+        identifier=name,
+        description=f"{name} device",
+        target_aliases=(name,),
+        instructions=f"Instructions for {name}",
+        tool_schemas=[{
+            "type": "function", "name": tool_name, "description": tool_name,
+            "parameters": {"type": "object", "properties": {}},
+        }],
+        stream_resources=(),
+    )
 
 
-if __name__ == "__main__":
-    unittest.main()
+class QwenLazyRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.router = QwenRouter("http://localhost:8010/v1/chat/completions", "qwen-test")
+        self.skills = [skill("tonypi", "tonypi_call_tool"), skill("rospug", "rospug_call_tool")]
+
+    def test_conversation_skips_full_skill_catalog_and_tools(self):
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"conversation","answer":"Hello!"}'},
+        ]) as complete:
+            result = self.router.route("hi", self.skills, connected=None, frame=None,
+                                      glasses_available=False)
+        self.assertEqual(result, {"answer": "Hello!"})
+        self.assertEqual(complete.call_count, 1)
+        scope_payload = complete.call_args.args[0]
+        self.assertEqual(scope_payload["max_tokens"], 128)
+
+    def test_skill_request_loads_only_selected_skill(self):
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"skill","skill":"tonypi"}'},
+            {"tool_calls": [{
+                "id": "call-1", "function": {
+                    "name": "tonypi_call_tool", "arguments": "{}",
+                },
+            }]},
+        ]) as complete:
+            result = self.router.route("TonyPi status", self.skills, connected=None,
+                                      frame=None, glasses_available=False)
+        self.assertEqual(result["name"], "tonypi_call_tool")
+        final_payload = complete.call_args_list[1].args[0]
+        self.assertEqual([tool["function"]["name"] for tool in final_payload["tools"]],
+                         ["tonypi_call_tool"])
+        self.assertIn("Instructions for tonypi", final_payload["messages"][0]["content"])
+        self.assertNotIn("Instructions for rospug", final_payload["messages"][0]["content"])
+        self.assertEqual(final_payload["max_tokens"], 512)
+
+    def test_invalid_scope_uses_full_router(self):
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"tony pie"}'},
+            {"content": "Thanks for correcting me. That's TonyPi."},
+        ]) as complete:
+            result = self.router.route("this is a tony pie", self.skills,
+                                       connected=None, frame=None, glasses_available=False)
+        self.assertEqual(result, {"answer": "Thanks for correcting me. That's TonyPi."})
+        final_payload = complete.call_args_list[1].args[0]
+        self.assertEqual(len(final_payload["tools"]), 2)

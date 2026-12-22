@@ -49,9 +49,9 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                     record_event("agent_error", {"stage": "phone_transcript", "message": "Expired queued utterance."})
                     continue
                 if frame is None:
-                    agent.handle_command(command, epoch=epoch)
+                    agent.handle_command(command, epoch=epoch, source="phone")
                 else:
-                    agent.handle_command(command, epoch=epoch, frame=frame)
+                    agent.handle_command(command, epoch=epoch, source="phone", frame=frame)
             except Exception as error:
                 record_event("agent_error", {"stage": "phone_transcript", "error": type(error).__name__})
             finally:

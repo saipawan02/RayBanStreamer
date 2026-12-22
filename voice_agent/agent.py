@@ -27,7 +27,6 @@ from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResu
 
 ROOT = Path(__file__).resolve().parents[1]
 RTSP_URL = "rtsp://localhost:8554/glasses"
-RELAY_URL = "http://127.0.0.1:8001"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 EVENT_LOG_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)
@@ -36,6 +35,11 @@ GLASSES_PREFIX = re.compile(r"^glasses\b[\s,!.?]*", re.IGNORECASE)
 PUNCTUATION = re.compile(r"[^a-z0-9 ]+")
 STOP_COMMANDS = frozenset({"stop", "stop robot", "cancel workflow", "stop workflow"})
 RECENT_VIEW_SECONDS = 180
+
+
+def relay_url() -> str:
+    """Return the relay address after local .env settings have been loaded."""
+    return os.environ.get("RELAY_URL", "http://192.168.1.32:8001").rstrip("/")
 
 
 def get_json(url: str, timeout: float = 3) -> dict[str, Any]:
@@ -281,12 +285,20 @@ class GeminiRouter:
 class QwenRouter(GeminiRouter):
     """OpenAI-compatible chat completions with the same workflow contract."""
 
-    def __init__(self, url: str, model: str, api_key: str = ""):
+    def __init__(self, url: str, model: str, api_key: str = "", max_tokens: int = 512,
+                 image_max_dimension: int = 768, reasoning_effort: str = "none"):
         if not url.startswith(("http://", "https://")):
             raise ValueError("QWEN_URL must be an HTTP(S) chat completions URL")
+        if not 128 <= max_tokens <= 2048:
+            raise ValueError("QWEN_MAX_TOKENS must be between 128 and 2048")
+        if not 256 <= image_max_dimension <= 1600:
+            raise ValueError("QWEN_IMAGE_MAX_DIM must be between 256 and 1600")
         self.url = url
         self.model = model
         self.api_key = api_key
+        self.max_tokens = max_tokens
+        self.image_max_dimension = image_max_dimension
+        self.reasoning_effort = reasoning_effort.strip()
         self.thinking_level = "provider default"
 
     @staticmethod
@@ -301,15 +313,179 @@ class QwenRouter(GeminiRouter):
                 }})
         return converted
 
+    def _model_image(self, image: bytes | None) -> bytes | None:
+        if image is None:
+            return None
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return image
+
+        try:
+            decoded = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if decoded is None:
+                return image
+            height, width = decoded.shape[:2]
+            scale = min(1.0, self.image_max_dimension / max(height, width))
+            if scale < 1.0:
+                decoded = cv2.resize(decoded, (round(width * scale), round(height * scale)),
+                                     interpolation=cv2.INTER_AREA)
+            encoded = cv2.imencode(".jpg", decoded, [cv2.IMWRITE_JPEG_QUALITY, 70])[1]
+            return encoded.tobytes()
+        except (ValueError, cv2.error):
+            return image
+
+    @staticmethod
+    def _compact_text(value: str, limit: int = 6000) -> str:
+        if len(value) <= limit:
+            return value
+        return value[:4200] + "\n...[tool result shortened]...\n" + value[-1600:]
+
+    @staticmethod
+    def _json_object(text: str) -> dict | None:
+        start = text.find("{")
+        if start < 0:
+            return None
+        try:
+            value, _ = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _complete(self, payload: dict, timeout: float, *, stage: str = "completion") -> dict:
+        started = time.monotonic()
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = Request(self.url, data=json.dumps(payload).encode(), method="POST",
+                          headers=headers)
+        try:
+            with urlopen(request, timeout=max(0.1, min(timeout, 90))) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            server_detail = error.read(2048).decode("utf-8", errors="replace").strip()
+            server_detail = server_detail.encode("ascii", errors="replace").decode("ascii")
+            detail = (f"Qwen returned HTTP {error.code}: {server_detail[:400]}"
+                      if server_detail else f"Qwen returned HTTP {error.code}.")
+            if error.code == 400 and "reasoning_effort" in payload:
+                retry_payload = dict(payload)
+                retry_payload.pop("reasoning_effort", None)
+                record_event("model_log", {
+                    "level": "warning", "message":
+                    "Qwen rejected reasoning_effort, retrying without it",
+                })
+                return self._complete(retry_payload, timeout, stage=stage)
+            if error.code in {429, 502, 503, 504}:
+                raise TransientGeminiError(detail) from error
+            raise GeminiError(detail) from error
+        except TimeoutError as error:
+            raise TransientGeminiError("Qwen took too long to respond.") from error
+        except (OSError, URLError) as error:
+            raise GeminiError("I could not reach Qwen. Check QWEN_URL and the network.") from error
+        except ValueError as error:
+            raise GeminiError("Qwen returned an unreadable response.") from error
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            record_event("model_usage", {
+                "provider": "qwen", "model": self.model, "stage": stage,
+                "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"),
+                "total_tokens": usage.get("total_tokens"),
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            })
+        choices = result.get("choices") or []
+        if not choices:
+            raise GeminiError("Qwen returned no choices.")
+        return choices[0].get("message") or {}
+
+    def _select_scope(self, command: str, skills, frame: bytes | None,
+                      glasses_available: bool, timeout: float) -> tuple[str, str]:
+        index = [{
+            "name": skill.identifier,
+            "description": getattr(skill, "description", getattr(skill, "visual_description", "")),
+            "aliases": list(getattr(skill, "target_aliases", (skill.identifier,))),
+            "tools": [tool["name"] for tool in skill.tool_schemas],
+        } for skill in skills]
+        prompt = (
+            "Classify a wearable assistant request before loading skill details. Return only JSON. "
+            'Use {"scope":"conversation"} for ordinary conversation or general questions. '
+            'Use {"scope":"glasses_view"} when the user asks what the glasses camera sees. '
+            'For identifying an unnamed robot in the glasses view, use glasses_view. '
+            'Use {"scope":"skill","skill":"name"} when one registered skill is needed. '
+            'For conversation, include a short reply as {"scope":"conversation","answer":"..."}. '
+            "If the user corrects an earlier visual identification, acknowledge their label "
+            "as the observed robot; do not dispute it from a generic appearance. "
+            "Choose only a name from the registry. Never perform an action.\n"
+            f"Registry: {json.dumps(index, ensure_ascii=False)}\n"
+            f"Glasses camera available: {glasses_available}"
+        )
+        content = [{"type": "text", "text": command}]
+        if frame is not None:
+            content.append({"type": "image", "data": base64.b64encode(frame).decode(),
+                            "mime_type": "image/jpeg"})
+        scope_payload = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": prompt},
+                         {"role": "user", "content": self._parts(content)}],
+            "stream": False, "max_tokens": 128,
+        }
+        if self.reasoning_effort:
+            scope_payload["reasoning_effort"] = self.reasoning_effort
+        message = self._complete(scope_payload, timeout, stage="scope")
+        selection = self._json_object(message.get("content") or "")
+        if selection == {"scope": "conversation"}:
+            return "conversation", ""
+        if (selection and selection.get("scope") == "conversation"
+                and isinstance(selection.get("answer"), str)):
+            return "conversation", selection["answer"]
+        if selection == {"scope": "glasses_view"} and glasses_available:
+            return "glasses_view", ""
+        if (selection and selection.get("scope") == "skill"
+                and selection.get("skill") in {skill.identifier for skill in skills}):
+            return selection["skill"], ""
+        record_event("model_log", {"level": "warning", "stage": "scope",
+                                   "message": "Invalid scope selection; using full routing."})
+        return "all", ""
+
     def route(
         self, command: str, skills, *, connected: str | None, frame: bytes | None,
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
         recent_turns: tuple[tuple[str, str], ...] = (),
     ) -> dict | None:
+        all_skills = skills
+        model_frame = self._model_image(frame)
+        scope = None
+        scope_answer = ""
+        if not history and len(skills) > 1:
+            scope, scope_answer = self._select_scope(
+                command, skills, model_frame, glasses_available, timeout)
+            if scope == "conversation":
+                if scope_answer:
+                    return {"answer": scope_answer}
+                skills = []
+            elif scope == "glasses_view":
+                skills = []
+            elif scope != "all":
+                skills = [skill for skill in skills if skill.identifier == scope]
+        elif history and len(skills) > 1:
+            previous_calls = [item for item in history if item.get("type") == "function_call"]
+            last_call = previous_calls[-1] if previous_calls else None
+            if last_call and last_call.get("name") == "identify_device":
+                target = last_call.get("arguments", {}).get("target")
+                skills = [skill for skill in skills if skill.identifier == target]
+            elif last_call:
+                owners = {
+                    tool["name"]: skill.identifier
+                    for skill in skills for tool in skill.tool_schemas
+                }
+                owner = owners.get(last_call.get("name"))
+                if owner:
+                    skills = [skill for skill in skills if skill.identifier == owner]
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in skills if visual_skill(skill)]
-        if visual and (glasses_available or frame is not None):
+        visual = [skill.identifier for skill in all_skills if visual_skill(skill)]
+        if skills and visual and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
                               "description": "Identify one clearly visible registered robot in the current glasses frame. "
                                              "For an unnamed robot request, call this before any robot tool.",
@@ -320,12 +496,17 @@ class QwenRouter(GeminiRouter):
                 tools.append({"type": "function", "name": "request_camera_view",
                               "description": "Read a fresh frame from the user's glasses camera.",
                               "parameters": {"type": "object", "properties": {}}})
+        elif not skills and not history and command and glasses_available:
+            if scope == "glasses_view":
+                tools.append({"type": "function", "name": "request_camera_view",
+                              "description": "Read a fresh frame from the user's glasses camera.",
+                              "parameters": {"type": "object", "properties": {}}})
         streams = ", ".join(resource["name"] for skill in skills
                             for resource in getattr(skill, "stream_resources", ())
                             if resource.get("name"))
         prompt = (f"{SYSTEM_PROMPT}\n\nConnected visual device: {connected or 'none'} "
                   "(connection state is not target selection).\n"
-                  f"Robots named in this request: {', '.join(named_visual_targets(command, skills)) or 'none'}. "
+                  f"Robots named in this request: {', '.join(named_visual_targets(command, all_skills)) or 'none'}. "
                   "Use a named robot's tools for its robot requests.\n"
                   f"Most recent camera viewpoint: {recent_view or 'none'}. "
                   "This identifies the source of the previous view, not a current image.\n"
@@ -334,8 +515,8 @@ class QwenRouter(GeminiRouter):
                   f"Registered skills:\n{skill_catalog(skills)}")
         if not history:
             content = [{"type": "text", "text": command}]
-            if frame is not None:
-                content.append({"type": "image", "data": base64.b64encode(frame).decode(),
+            if model_frame is not None:
+                content.append({"type": "image", "data": base64.b64encode(model_frame).decode(),
                                 "mime_type": "image/jpeg"})
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
@@ -348,8 +529,8 @@ class QwenRouter(GeminiRouter):
                            if all(part["type"] == "text" for part in parts) else parts)
                 messages.append({"role": "user", "content": content})
             elif kind == "model_output":
-                messages.append({"role": "assistant", "content": " ".join(
-                    part["text"] for part in item.get("content", []) if part.get("type") == "text")})
+                messages.append({"role": "assistant", "content": self._compact_text(" ".join(
+                    part["text"] for part in item.get("content", []) if part.get("type") == "text"), 2000)})
             elif kind == "function_call":
                 tool_call = {
                     "id": item["id"], "type": "function", "function": {
@@ -365,39 +546,19 @@ class QwenRouter(GeminiRouter):
                 text_parts = [part["text"] for part in parts if part["type"] == "text"]
                 images = [part for part in parts if part["type"] == "image_url"]
                 messages.append({"role": "tool", "tool_call_id": item["call_id"],
-                                 "content": " ".join(text_parts)})
+                                 "content": self._compact_text(" ".join(text_parts))})
                 if images:
                     messages.append({"role": "user", "content": [
                         {"type": "text", "text": "Fresh tool camera view:"}, *images]})
         payload = {"model": self.model, "messages": messages, "stream": False,
-                   "tools": [{"type": "function", "function": {
-                       "name": tool["name"], "description": tool["description"],
-                       "parameters": tool["parameters"]}} for tool in tools]}
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        request = Request(self.url, data=json.dumps(payload).encode(), method="POST",
-                          headers=headers)
-        try:
-            with urlopen(request, timeout=max(0.1, min(timeout, 90))) as response:
-                result = json.load(response)
-        except HTTPError as error:
-            server_detail = error.read(2048).decode("utf-8", errors="replace").strip()
-            server_detail = server_detail.encode("ascii", errors="replace").decode("ascii")
-            detail = f"Qwen returned HTTP {error.code}: {server_detail[:400]}" if server_detail else f"Qwen returned HTTP {error.code}."
-            if error.code in {429, 502, 503, 504}:
-                raise TransientGeminiError(detail) from error
-            raise GeminiError(detail) from error
-        except TimeoutError as error:
-            raise TransientGeminiError("Qwen took too long to respond.") from error
-        except (OSError, URLError) as error:
-            raise GeminiError("I could not reach Qwen. Check QWEN_URL and the network.") from error
-        except ValueError as error:
-            raise GeminiError("Qwen returned an unreadable response.") from error
-        choices = result.get("choices") or []
-        if not choices:
-            raise GeminiError("Qwen returned no choices.")
-        message = choices[0].get("message") or {}
+                   "max_tokens": self.max_tokens}
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        if tools:
+            payload["tools"] = [{"type": "function", "function": {
+                "name": tool["name"], "description": tool["description"],
+                "parameters": tool["parameters"]}} for tool in tools]
+        message = self._complete(payload, timeout)
         calls = []
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
@@ -461,7 +622,7 @@ class VoiceAgent:
         """Warm the model as soon as glasses connect, without waiting for the first command."""
         while True:
             try:
-                sessions = get_json(f"{RELAY_URL}/control/sessions").get("sessions", [])
+                sessions = get_json(f"{relay_url()}/control/sessions").get("sessions", [])
                 if len(sessions) == 1:
                     self._warm_router(sessions[0])
             except (URLError, TimeoutError, ValueError):
@@ -470,7 +631,7 @@ class VoiceAgent:
 
     def _refresh_session(self) -> None:
         try:
-            sessions = get_json(f"{RELAY_URL}/control/sessions").get("sessions", [])
+            sessions = get_json(f"{relay_url()}/control/sessions").get("sessions", [])
         except (URLError, TimeoutError, ValueError):
             sessions = []
         current = sessions[0] if len(sessions) == 1 else None
@@ -521,7 +682,7 @@ class VoiceAgent:
 
     def _send_feedback(self, session_id: str, message: str) -> None:
         request = Request(
-            f"{RELAY_URL}/control/{session_id}/speak",
+            f"{relay_url()}/control/{session_id}/speak",
             data=json.dumps({"text": message}).encode(),
             method="POST",
             headers={"Content-Type": "application/json"},
@@ -824,15 +985,16 @@ class VoiceAgent:
         return self.handle_command(command_text, epoch=self.command_epoch, source="text")
 
     def handle_command(
-        self, command_text: str, *, epoch: int, source: Literal["voice", "text"] = "voice",
+        self, command_text: str, *, epoch: int,
+        source: Literal["voice", "phone", "text"] = "voice",
         frame: bytes | None = None,
     ) -> str | None:
         command = normalize(command_text)
         if not command:
             return None
         self._refresh_session()
-        from_glasses = source == "voice"
-        if from_glasses and not self.session_id and self.feedback:
+        from_glasses = source in {"voice", "phone"}
+        if source == "voice" and not self.session_id and self.feedback:
             record_event("agent_error", {"stage": "session", "message": "No unique glasses control session."})
             return None
         now = time.monotonic()

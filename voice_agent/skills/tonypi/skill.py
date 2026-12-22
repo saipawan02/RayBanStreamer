@@ -73,10 +73,12 @@ class TonyPiSkill:
     identifier = "tonypi"
     visually_identifiable = True
     target_aliases = ("tonypi", "tony pi", "tony pie")
-    description = "TonyPi humanoid balance, walking, gestures, head controls and camera."
+    description = (
+        "TonyPi robot with balance, walking, gestures, head controls and camera. "
+        "In the confirmed glasses image it appears small, white, and boxy."
+    )
     visual_description = (
-        "TonyPi is a small white humanoid robot with two legs, two arms, a head-mounted camera, "
-        "and a balance service."
+        "In the confirmed glasses image, TonyPi appears small, white, and boxy."
     )
 
     def __init__(self, base_url: str, *, dry_run: bool = False):
