@@ -211,7 +211,7 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                 pass
 
     try:
-        server = CommandServer(("127.0.0.1", port), Handler)
+        server = CommandServer((os.environ.get("VOICE_AGENT_BIND", "127.0.0.1"), port), Handler)
     except OSError as error:
         raise RuntimeError(f"Control Room port {port} is already occupied or unavailable") from error
 

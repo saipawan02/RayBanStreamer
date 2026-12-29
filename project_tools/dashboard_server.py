@@ -19,6 +19,9 @@ EVENTS_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 TELEMETRY_URL = os.environ.get("TELEMETRY_URL", "http://glasses-telemetry:8000")
 RELAY_URL = os.environ.get("RELAY_URL", "http://glasses-relay:8001")
 MEDIA_API_URL = os.environ.get("MEDIA_API_URL", "http://mediamtx:9997")
+SERVICE_CONTROL_URL = os.environ.get("SERVICE_CONTROL_URL", "http://host.docker.internal:8091")
+PUBLIC_HLS_PORT = os.environ.get("PUBLIC_HLS_PORT", "8888")
+PUBLIC_RTSP_PORT = os.environ.get("PUBLIC_RTSP_PORT", "8554")
 AGENT_HOST = "host.docker.internal" if Path("/.dockerenv").exists() else "127.0.0.1"
 AGENT_URL = os.environ.get("VOICE_AGENT_URL", f"http://{AGENT_HOST}:8093").rstrip("/")
 
@@ -52,8 +55,24 @@ def read_events(limit: int = 1000) -> list[dict]:
 
 
 def service_control(path: str, method: str = "GET") -> dict:
+    if not SERVICE_CONTROL_URL:
+        if method != "GET":
+            return {"error": "Use docker compose to manage services."}
+        checks = {
+            "glasses-telemetry": f"{TELEMETRY_URL}/health",
+            "glasses-relay": f"{RELAY_URL}/health",
+            "mediamtx": f"{MEDIA_API_URL}/v3/config/global/get",
+        }
+        services = {}
+        for name, url in checks.items():
+            result = fetch_json(url)
+            services[name] = (
+                "running" if result["ok"] or (name == "mediamtx" and result.get("status") == 401)
+                else "missing"
+            )
+        return {"managed": False, "services": services}
     try:
-        with urlopen(Request(f"http://host.docker.internal:8091{path}", method=method), timeout=15) as response:
+        with urlopen(Request(f"{SERVICE_CONTROL_URL}{path}", method=method), timeout=15) as response:
             return json.load(response)
     except (OSError, URLError, ValueError) as error:
         return {"error": str(error)}
@@ -78,10 +97,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({
                 "telemetry": fetch_json(f"{TELEMETRY_URL}/health"),
                 "relay": fetch_json(f"{RELAY_URL}/health"),
-                "media": fetch_json(f"{MEDIA_API_URL}/v3/paths/get/glasses"),
+                "media": fetch_json(f"{MEDIA_API_URL}/v3/config/global/get"),
                 "streams": {
-                    "hls": f"http://{public_host}:8888/glasses/index.m3u8",
-                    "rtsp": f"rtsp://{public_host}:8554/glasses",
+                    "hls": f"http://{public_host}:{PUBLIC_HLS_PORT}/glasses/index.m3u8",
+                    "rtsp": f"rtsp://{public_host}:{PUBLIC_RTSP_PORT}/glasses",
                 },
             })
             return

@@ -26,7 +26,7 @@ from vision import capture_frame
 from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResult, TransientModelError
 
 ROOT = Path(__file__).resolve().parents[1]
-RTSP_URL = "rtsp://localhost:8554/glasses"
+RTSP_URL = os.environ.get("GLASSES_RTSP_URL", "rtsp://localhost:8554/glasses")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 EVENT_LOG_PATH = ROOT / "logs" / "voice-agent-events.jsonl"
 WAKE = re.compile(r"^(?:hey|he)[\s,!.?]+glasses\b[\s,!.?]*", re.IGNORECASE)

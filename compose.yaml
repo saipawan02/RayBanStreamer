@@ -1,0 +1,111 @@
+name: raybanstreamer
+
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    restart: unless-stopped
+    env_file: server/mediamtx/.env
+    volumes:
+      - ./server/mediamtx/mediamtx.yml:/mediamtx.yml:ro
+      - ./data/recordings:/recordings
+    ports:
+      - "${RTMP_PORT:-1935}:1935"
+      - "${RTSP_PORT:-8554}:8554"
+      - "${HLS_PORT:-8888}:8888"
+      - "${SRT_PORT:-8890}:8890/udp"
+      - "${MEDIA_API_PORT:-9997}:9997"
+
+  telemetry:
+    build:
+      context: ./server/telemetry
+      dockerfile: Dockerfile.compose
+    restart: unless-stopped
+    env_file: server/telemetry/.env
+    environment:
+      DATA_ROOT: /srv/glasses
+      TELEMETRY_BIND: 0.0.0.0
+    volumes:
+      - ./data:/srv/glasses
+    ports:
+      - "${TELEMETRY_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  relay:
+    build:
+      context: .
+      dockerfile: server/relay/Dockerfile
+    restart: unless-stopped
+    env_file: server/telemetry/.env
+    environment:
+      MEDIAMTX_RTMP_URL: rtmp://mediamtx:1935/glasses
+      RELAY_LOG_DIR: /logs
+    volumes:
+      - ./logs:/logs
+    ports:
+      - "${RELAY_PORT:-8001}:8001"
+    depends_on:
+      mediamtx:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  voice-agent:
+    build:
+      context: .
+      dockerfile: voice_agent/Dockerfile
+    restart: unless-stopped
+    env_file: voice_agent/.env
+    environment:
+      VOICE_AGENT_BIND: 0.0.0.0
+      RELAY_URL: http://relay:8001
+      GLASSES_RTSP_URL: rtsp://mediamtx:8554/glasses
+    volumes:
+      - ./logs:/app/logs
+    ports:
+      - "${VOICE_AGENT_PORT:-8093}:8093"
+    depends_on:
+      relay:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 12
+
+  control-room:
+    build:
+      context: .
+      dockerfile: project_tools/Dockerfile
+    restart: unless-stopped
+    environment:
+      TELEMETRY_URL: http://telemetry:8000
+      RELAY_URL: http://relay:8001
+      MEDIA_API_URL: http://mediamtx:9997
+      VOICE_AGENT_URL: http://voice-agent:8093
+      SERVICE_CONTROL_URL: ""
+      PUBLIC_HLS_PORT: ${HLS_PORT:-8888}
+      PUBLIC_RTSP_PORT: ${RTSP_PORT:-8554}
+    volumes:
+      - ./logs:/app/logs:ro
+    ports:
+      - "${CONTROL_ROOM_PORT:-8090}:8090"
+    depends_on:
+      telemetry:
+        condition: service_healthy
+      relay:
+        condition: service_healthy
+      voice-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6

@@ -7,7 +7,7 @@ import threading
 import time
 from urllib.request import urlopen
 
-RTSP_URL = "rtsp://localhost:8554/glasses"
+RTSP_URL = os.environ.get("GLASSES_RTSP_URL", "rtsp://localhost:8554/glasses")
 
 
 def relay_url() -> str:

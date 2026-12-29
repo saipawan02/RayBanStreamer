@@ -31,21 +31,52 @@ Telemetry Server    Relay Service
 
 ## Quick Start
 
-### 1. Start All Services
+### 1. Start the backend stack
 
 ```bash
-./start.sh
+docker compose up --build -d
 ```
 
-This starts:
+This starts MediaMTX, telemetry, the FFmpeg relay, the voice agent, and Control Room at
+`http://localhost:8090`. Run `docker compose ps` to see health and `docker compose logs -f`
+to follow the services. Stop them with `docker compose down`; recordings and event logs remain
+in `data/` and `logs/`.
+
+Before the first start, create these local configuration files from their examples and set
+the same `TELEMETRY_TOKEN` in the phone and `server/telemetry/.env`:
+
+```bash
+cp server/telemetry/.env.example server/telemetry/.env
+cp server/mediamtx/.env.example server/mediamtx/.env
+cp voice_agent/.env.example voice_agent/.env
+```
+
+Set a token of at least 16 characters, choose an LLM provider in `voice_agent/.env`, and
+configure its endpoint or API key. The Compose network overrides local relay and RTSP
+addresses. Qwen, MiniCPM, robots, and the phone remain LAN devices outside Compose. The
+Windows Chrome projector helper requires a host-side process; its skill cannot launch
+PowerShell from the Linux voice-agent container.
+
+On this cloud-backed Windows workspace, Docker Desktop's BuildKit can report `invalid file
+request` for cloud placeholder files. Use PowerShell's legacy builder for the first build:
+
+```powershell
+$env:DOCKER_BUILDKIT='0'
+docker compose up --build -d
+```
+
+The existing `./start.sh` remains available for the host-process workflow.
+
+The stack includes:
 - MediaMTX (streaming server)
 - Telemetry receiver (IMU data)
 - Relay service (video/audio)
 - Voice agent (provider selected in `voice_agent/.env`)
 - Control Room (`http://localhost:8090`)
 
-**The script will display your local IP address** - save this for the next step!
-Run it on Linux or WSL with Docker, Python 3, FFmpeg, and curl available. Configure `voice_agent/.env` before starting.
+Use the computer's LAN IP address in the phone app. Compose exposes ports 8000, 8001, 8090,
+8093, 8554, 8888, 9997, and 1935 to the host, plus UDP 8890. The Control Room's service cards show
+health; use `docker compose` to start and stop containers.
 
 ### 2. Install Android App
 
@@ -58,7 +89,7 @@ cd android
 
 **Important:** The app needs your machine's **local IP address** (not `localhost`).
 
-The `start-all.sh` script displays your IP when starting services, or find it manually:
+Find your IP manually:
 
 ```bash
 hostname -I | awk '{print $1}'
@@ -67,7 +98,7 @@ hostname -I | awk '{print $1}'
 
 **In the RayBanStreamer app:**
 - **Server Host**: `192.168.1.28` (use YOUR actual IP, no port number)
-- **WebSocket Token**: `test-token-change-me-in-production`
+- **WebSocket Token**: the `TELEMETRY_TOKEN` you set in `server/telemetry/.env`
 - Tap **SAVE SETTINGS**
 
 The app will automatically connect to:

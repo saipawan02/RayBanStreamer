@@ -174,7 +174,7 @@
     }
   }
   async function refreshServices() {
-    try { const r = await fetch('/api/services', { cache: 'no-store' }); const { services = {} } = await r.json(); for (const [name, state] of Object.entries(services)) { const card = document.querySelector(`[data-service="${name}"]`); const label = card?.querySelector('strong'); if (label) { label.textContent = state; label.className = state === 'running' ? 'ok' : state === 'missing' ? 'bad' : 'warn'; } } } catch {}
+    try { const r = await fetch('/api/services', { cache: 'no-store' }); const { services = {}, managed = true } = await r.json(); document.querySelectorAll('button[data-action]').forEach(button => { button.hidden = !managed; }); for (const [name, state] of Object.entries(services)) { const card = document.querySelector(`[data-service="${name}"]`); const label = card?.querySelector('strong'); if (label) { label.textContent = state; label.className = state === 'running' ? 'ok' : state === 'missing' ? 'bad' : 'warn'; } } } catch {}
   }
   let latestEvents = [];
   let lastEventsFingerprint = '';
