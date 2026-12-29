@@ -64,6 +64,7 @@ services:
     env_file: voice_agent/.env
     environment:
       VOICE_AGENT_BIND: 0.0.0.0
+      VOICE_INPUT: ${VOICE_INPUT:-meta_dat}
       RELAY_URL: http://relay:8001
       GLASSES_RTSP_URL: rtsp://mediamtx:8554/glasses
     volumes:

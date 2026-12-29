@@ -51,8 +51,10 @@ cp server/mediamtx/.env.example server/mediamtx/.env
 cp voice_agent/.env.example voice_agent/.env
 ```
 
-Set a token of at least 16 characters, choose an LLM provider in `voice_agent/.env`, and
-configure its endpoint or API key. The Compose network overrides local relay and RTSP
+Set a token of at least 16 characters by default, choose an LLM provider in `voice_agent/.env`, and
+configure its endpoint or API key. For an existing shorter token, set
+`TELEMETRY_MIN_TOKEN_LEN` to its length in `server/telemetry/.env` (minimum 8). Compose
+defaults to Meta DAT phone transcripts. The Compose network overrides local relay and RTSP
 addresses. Qwen, MiniCPM, robots, and the phone remain LAN devices outside Compose. The
 Windows Chrome projector helper requires a host-side process; its skill cannot launch
 PowerShell from the Linux voice-agent container.
