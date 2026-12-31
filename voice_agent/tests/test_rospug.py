@@ -24,20 +24,23 @@ class RoSPugSkillTest(unittest.TestCase):
         self.assertEqual(skill.identifier, "rospug")
         self.assertEqual(skill.tools.base_url, "http://192.0.2.5:8765")
 
-    def test_visual_identification_checks_rospug_and_retains_target(self):
+    def test_visual_identification_retains_target_without_status_probe(self):
         tonypi = TonyPiSkill("192.0.2.9", dry_run=True)
         agent = VoiceAgent(object(), [tonypi, self.skill], feedback=False)
+        identified = {"name": None}
         with patch.object(self.skill.tools, "status", return_value="RoSPug is online") as status:
             answer, frame = agent._apply_decision(
                 {"name": "identify_device", "arguments": {
                     "target": "rospug", "answer": "That is RoSPug."
                 }}, b"jpeg frame", "what robot is this", Event(), from_glasses=False,
+                identified_target=identified,
             )
-        self.assertEqual((answer, frame), ("That is RoSPug. RoSPug is reachable.", None))
-        self.assertTrue(self.skill.connected)
-        self.assertEqual(agent._connected_device(), "rospug")
-        self.assertEqual(agent.active_visual_device, "rospug")
-        status.assert_called_once()
+        self.assertEqual((answer, frame), ("That is RoSPug.", None))
+        self.assertEqual(identified["name"], "rospug")
+        self.assertFalse(self.skill.connected)
+        self.assertIsNone(agent._connected_device())
+        self.assertIsNone(agent.active_visual_device)
+        status.assert_not_called()
         self.assertTrue(visual_skill(self.skill))
 
     def test_health_and_remote_instructions_use_documented_paths(self):

@@ -31,15 +31,14 @@ class MiniCPMRouterTests(unittest.TestCase):
         with patch.object(router, "_ask", new=ask), patch("agent.record_event"), \
                 patch.object(skill.tools, "_invoke", side_effect=[
                     '{"state":"running","phase":"balance"}',
-                    '{"state":"running","phase":"balance"}',
                     '{"state":"done"}',
                     '{"state":"running","phase":"balance"}',
                 ]) as invoke:
             reply = agent._dispatch("wave", "wave", Event(), from_glasses=True, frame=b"jpeg")
         self.assertEqual(reply, "TonyPi waved.")
         self.assertEqual([c.args[0] for c in invoke.call_args_list],
-                         ["balance_status", "balance_status", "do_action", "balance_status"])
-        self.assertEqual(invoke.call_args_list[2].args[1], {"name": "wave", "wait": True})
+                         ["balance_status", "do_action", "balance_status"])
+        self.assertEqual(invoke.call_args_list[1].args[1], {"name": "wave", "wait": True})
         self.assertNotIn("anBlZw==", str(ask.call_args_list[0]))
         self.assertIn("anBlZw==", str(ask.call_args_list[1]))
         self.assertNotIn("anBlZw==", str(ask.call_args_list[2]))

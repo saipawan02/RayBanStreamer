@@ -20,3 +20,5 @@ voice_agent/models
 *.apk
 *.jpg
 *.jpeg
+!voice_agent/skills/robot_vision/references/*.jpg
+!voice_agent/skills/robot_vision/references/*.jpeg

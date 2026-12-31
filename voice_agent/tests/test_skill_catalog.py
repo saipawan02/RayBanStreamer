@@ -21,6 +21,14 @@ class SkillCatalogTests(unittest.TestCase):
         self.assertNotIn("tonypi", SYSTEM_PROMPT.lower())
         self.assertNotIn("rospug", SYSTEM_PROMPT.lower())
 
+    def test_visual_appearance_is_available_to_identification(self):
+        skill = SimpleNamespace(identifier="reachy-mini", description="Control Reachy",
+                                visual_description="Two black eyes in a white head",
+                                visually_identifiable=True, context="available",
+                                instructions="Read status", tool_schemas=[])
+        self.assertIn("Visual appearance: Two black eyes in a white head",
+                      skill_catalog([skill]))
+
     def test_named_robot_target_is_found_without_selecting_a_tool(self):
         robots = [
             SimpleNamespace(identifier="tonypi", vision_tools={"robot_action"},

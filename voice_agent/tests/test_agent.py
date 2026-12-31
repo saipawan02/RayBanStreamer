@@ -98,19 +98,40 @@ class AgentTests(unittest.TestCase):
         self.skill.reset()
         self.sessions.stop()
 
-    def test_question_identifies_connects_and_retains_connection(self):
+    def test_identification_does_not_probe_status_before_follow_up(self):
         self.assertIsNone(self.agent.handle_transcript("what is this"))
-        self.assertIn("TonyPi is balancing", self.agent.handle_command(
-            "what is this", epoch=self.agent.command_epoch, frame=b"jpeg frame"))
-        self.assertTrue(self.skill.connected)
+        with patch.object(self.skill, "start", side_effect=AssertionError("status probe")):
+            self.assertEqual("That is TonyPi.", self.agent.handle_command(
+                "what is this", epoch=self.agent.command_epoch, frame=b"jpeg frame"))
+        self.assertFalse(self.skill.connected)
         self.assertEqual(self.captures, [])
         with patch.object(module, "get_json", return_value={"sessions": ["session-two"]}):
             self.assertEqual(self.agent.handle_command(
                 "wave", epoch=self.agent.command_epoch, frame=b"jpeg frame"),
                 "TonyPi would wave.")
-        self.assertTrue(self.skill.connected)
         self.assertEqual(self.captures, [])
-        self.assertEqual(self.router.calls[-1], ("wave", "tonypi", b"jpeg frame"))
+        self.assertEqual(self.router.calls[-1], ("wave", None, b"jpeg frame"))
+
+    def test_visual_identification_can_continue_to_requested_status(self):
+        identified = {"name": None}
+        decision = {"name": "identify_device", "arguments": {
+            "target": "tonypi", "answer": "That is TonyPi.",
+        }}
+        result, _ = self.agent._apply_decision(
+            decision, b"current frame", "status of this robot", threading.Event(),
+            from_glasses=False, identified_target=identified,
+        )
+        self.assertEqual(result, "That is TonyPi.")
+        self.assertEqual(identified["name"], "tonypi")
+        self.assertFalse(self.skill.connected)
+        status, _ = self.agent._apply_decision(
+            {"name": "tonypi_call_tool", "arguments": {
+                "tool_name": "balance_status", "arguments": {},
+            }}, b"current frame", "status of this robot", threading.Event(),
+            from_glasses=False, identified_target=identified,
+        )
+        self.assertIn("TonyPi is balancing", status)
+        self.assertTrue(self.skill.connected)
 
     def test_phone_transcript_runs_without_a_relay_control_session(self):
         with patch.object(module, "get_json", return_value={"sessions": []}), \
@@ -164,6 +185,18 @@ class AgentTests(unittest.TestCase):
         self.assertIsNone(frame)
         send.assert_not_called()
 
+    def test_unclear_robot_identification_asks_instead_of_acting(self):
+        decision = {"name": "identify_device", "arguments": {
+            "target": "unclear", "answer": "I am not sure.",
+        }}
+        with patch.object(self.skill.tools, "call") as send:
+            result, frame = self.agent._apply_decision(
+                decision, b"current frame", "wave", threading.Event(), from_glasses=False,
+            )
+        self.assertIn("Which robot do you mean?", result)
+        self.assertIsNone(frame)
+        send.assert_not_called()
+
     def test_feedback_does_not_block_next_command(self):
         live_agent = module.VoiceAgent(self.router, self.skill, feedback=True)
         release = threading.Event()
@@ -183,6 +216,7 @@ class AgentTests(unittest.TestCase):
         self.assertLess(len(spoken.split()), 50)
         self.assertIn("Navigation: active and localized", spoken)
         self.assertNotIn("192.168.1.5", spoken)
+        self.assertLessEqual(len(spoken), 300)
         self.assertEqual(module.spoken_reply("RoSPug is ready."), "RoSPug is ready.")
         self.assertEqual(module.spoken_reply("TonyPi is ready."), "Tony Pie is ready.")
         self.assertEqual(module.spoken_reply("RoSPug did not confirm nav_start: TimeoutError"),
@@ -192,6 +226,10 @@ class AgentTests(unittest.TestCase):
                   "Equipment was active.")
         self.assertIn("The lab was busy, with five people near the dock.",
                       module.spoken_reply(report))
+
+    def test_spoken_reply_caps_a_long_unspaced_status(self):
+        spoken = module.spoken_reply('{"status":"' + "x" * 800 + '"}')
+        self.assertLessEqual(len(spoken), 300)
 
     def test_spoken_reply_reads_a_requested_place_list(self):
         answer = ("RoSPug can go to these named places:\n"
@@ -439,8 +477,10 @@ class GeminiTests(unittest.TestCase):
             )
             payload = json.loads(open_url.call_args.args[0].data)
         self.assertEqual(result["arguments"]["arguments"]["name"], "wave")
-        self.assertEqual(len(payload["input"][0]["content"]), 2)
-        self.assertEqual(payload["input"][0]["content"][1]["type"], "image")
+        content = payload["input"][0]["content"]
+        self.assertEqual(content[0]["text"], "wave")
+        self.assertEqual(content[1]["text"], "Current glasses frame to identify:")
+        self.assertEqual(content[2]["type"], "image")
         self.assertIn("tonypi_call_tool", {tool["name"] for tool in payload["tools"]})
         self.assertEqual(payload["generation_config"]["thinking_level"], "high")
 

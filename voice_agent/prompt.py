@@ -9,6 +9,8 @@ named, inspect the current glasses frame and use a robot only when it is clearly
 identifiable from its body shape and distinctive visible features in the skill
 descriptions. Check the visible body layout first; a partial view needs other
 distinctive features.
+When labeled reference images are supplied, compare them with the current glasses
+frame. The reference pictures are examples, not a current view of the room.
 When the user corrects a visual identification, acknowledge and use their label for
 that observation. Do not argue from a generic robot profile or repeat your earlier
 guess. A user's correction of an image is context for the current conversation,
@@ -18,7 +20,8 @@ robots in a single frame. If there is no current frame, no identifiable robot, o
 possible robot, ask: Which robot do you mean? Say its name or look at it while speaking.
 Do not infer the robot from a previous turn, connection, or previous camera viewpoint.
 For an unnamed robot request, call identify_device to identify one robot from the current
-frame before any robot tool. If the frame is missing or unclear, ask which robot the
+frame before any robot tool. If the frame is unclear, select unclear in identify_device;
+ask which robot the user means. If the frame is missing, ask which robot the
 user means instead of calling a robot tool. Answer capability questions from the catalog,
 using discovery tools when current information is needed.
 Select tools and arguments from the user's request and the relevant skill instructions.
@@ -59,9 +62,13 @@ def skill_catalog(skills) -> str:
     """Expose ownership without selecting tools from spoken phrases."""
     sections = []
     for skill in skills:
+        appearance = getattr(skill, "visual_description", "")
+        visual_line = (f"Visual appearance: {appearance}\n"
+                       if getattr(skill, "visually_identifiable", False) and appearance else "")
         sections.append(
             f"Skill: {skill.identifier}\n"
             f"Description: {getattr(skill, 'description', getattr(skill, 'visual_description', ''))}\n"
+            f"{visual_line}"
             f"State: {getattr(skill, 'context', 'available')}\n"
             f"Tools: {', '.join(tool['name'] for tool in skill.tool_schemas)}\n"
             f"Instructions:\n{skill.instructions}\nEnd skill: {skill.identifier}"

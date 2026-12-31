@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -89,6 +91,19 @@ class QwenLazyRoutingTests(unittest.TestCase):
                                        frame_wait=lambda: self.fail("photo was requested"))
         self.assertEqual(result, {"answer": "Hello"})
 
+    def test_scope_does_not_classify_the_camera_frame(self):
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"robot_view"}'},
+            {"tool_calls": [{"id": "identify-1", "function": {
+                "name": "identify_device",
+                "arguments": '{"target":"unclear","answer":"Cannot identify it."}',
+            }}]},
+        ]) as complete, patch.object(self.router, "_model_image", side_effect=lambda x: x):
+            self.router.route("which robot is this", self.skills, connected=None,
+                              frame=b"\xff\xd8frame\xff\xd9")
+        scope_payload = complete.call_args_list[0].args[0]
+        self.assertEqual(scope_payload["messages"][-1]["content"], "which robot is this")
+
     def test_visual_request_waits_for_photo_after_scope(self):
         photo = b"\xff\xd8photo\xff\xd9"
         with patch.object(self.router, "_complete", side_effect=[
@@ -99,3 +114,71 @@ class QwenLazyRoutingTests(unittest.TestCase):
                                        frame=None, frame_wait=lambda: photo)
         self.assertEqual(result, {"answer": "I see a robot."})
         self.assertIn("image_url", str(complete.call_args_list[1].args[0]))
+
+    def test_unnamed_robot_view_keeps_all_visual_candidates(self):
+        photo = b"\xff\xd8photo\xff\xd9"
+        robots = [skill(name, name + "_tool")
+                  for name in ("rospug", "reachy-mini", "tonypi")]
+        for robot in robots:
+            robot.visually_identifiable = True
+            robot.visual_description = f"Reference appearance of {robot.identifier}"
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"robot_view"}'},
+            {"tool_calls": [{"id": "identify-1", "function": {
+                "name": "identify_device",
+                "arguments": '{"target":"reachy-mini","answer":"Reachy Mini."}',
+            }}]},
+        ]) as complete, patch.object(self.router, "_model_image", side_effect=lambda x: x):
+            decision = self.router.route("which robot is this", robots, connected=None,
+                                         frame=None, frame_wait=lambda: photo)
+        self.assertEqual(decision["name"], "identify_device")
+        payload = complete.call_args_list[1].args[0]
+        identify = next(t for t in payload["tools"]
+                        if t["function"]["name"] == "identify_device")
+        self.assertEqual(identify["function"]["parameters"]["properties"]["target"]["enum"],
+                         ["rospug", "reachy-mini", "tonypi", "unclear"])
+        self.assertEqual([t["function"]["name"] for t in payload["tools"]],
+                         ["identify_device"])
+        self.assertEqual(payload["tool_choice"], "required")
+        self.assertIn("Reference appearance of reachy-mini", payload["messages"][0]["content"])
+        self.assertIn("image_url", str(payload["messages"][-1]["content"]))
+
+    def test_general_view_scope_retains_visual_robot_tools(self):
+        robots = [skill(name, name + "_tool")
+                  for name in ("rospug", "reachy-mini", "tonypi")]
+        for robot in robots:
+            robot.visually_identifiable = True
+            robot.visual_description = robot.identifier + " appearance"
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"glasses_view"}'},
+            {"tool_calls": [{"id": "identify-1", "function": {
+                "name": "identify_device",
+                "arguments": '{"target":"rospug","answer":"RoSPug is visible."}',
+            }}]},
+        ]) as complete, patch.object(self.router, "_model_image", side_effect=lambda x: x):
+            decision = self.router.route("what is the status of this robot", robots,
+                                         connected=None, frame=b"\xff\xd8frame\xff\xd9")
+        self.assertEqual(decision["name"], "identify_device")
+        payload = complete.call_args_list[1].args[0]
+        self.assertIn("rospug appearance", payload["messages"][0]["content"])
+        self.assertIn("identify_device", [t["function"]["name"] for t in payload["tools"]])
+        self.assertIn("image_url", str(payload["messages"][-1]["content"]))
+
+    def test_unnamed_robot_view_sends_labeled_reference_images(self):
+        robot = skill("reachy-mini", "reachy_mini_status")
+        robot.visually_identifiable = True
+        robot.visual_reference = "reachy_mini"
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "reachy_mini.jpg").write_bytes(b"\xff\xd8reference\xff\xd9")
+            with patch("vision_references.REFERENCE_DIR", Path(directory)), \
+                 patch.object(self.router, "_model_image", side_effect=lambda x: x), \
+                 patch.object(self.router, "_complete", side_effect=[
+                     {"content": '{"scope":"robot_view"}'}, {"content": "Reachy Mini."},
+                 ]) as complete:
+                self.router.route("which robot is this", [robot, skill("other", "other_tool")],
+                                  connected=None, frame=b"\xff\xd8live\xff\xd9")
+        parts = complete.call_args_list[1].args[0]["messages"][-1]["content"]
+        self.assertEqual(parts[0]["text"], "which robot is this")
+        self.assertEqual(parts[1]["text"], "Current glasses frame to identify:")
+        self.assertEqual(parts[3]["text"], "Labeled reference image of reachy-mini:")
+        self.assertIn("image_url", parts[4])

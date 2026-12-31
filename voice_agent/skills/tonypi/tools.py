@@ -124,4 +124,6 @@ class TonyPiTools:
                 self.connected = not isinstance(result, ToolFailure)
             return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            if name == "balance_status" and isinstance(error, OSError):
+                return ToolFailure("TonyPi status service is unreachable.")
             return ToolFailure(f"TonyPi did not confirm {name} ({type(error).__name__}).")

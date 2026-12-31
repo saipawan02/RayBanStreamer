@@ -42,14 +42,13 @@ class RoSPugSkill:
     identifier = "rospug"
     target_aliases = ("rospug", "ros pug")
     visual_description = (
-        "RoSPug is a quadruped: a low, horizontal silver "
-        "robot with four long jointed legs and small dark feet. A camera points "
-        "forward from the front of the body, a short black cylindrical LiDAR sits "
-        "above it, and a rectangular metal computer enclosure sits on its back. "
-        "The four-legged body is the strongest cue. Exposed servos or a camera "
-        "alone do not distinguish it from TonyPi."
+        "Reference image: a compact gray and silver quadruped with a low, horizontal "
+        "body, four thin articulated legs, a forward camera, and a rectangular "
+        "metal computer box on its back. The four-legged stance and horizontal "
+        "body are the strongest cues, even when the camera is out of view."
     )
     visually_identifiable = True
+    visual_reference = "rospug"
     phrases = ("rospug", "ros pug", "rospug status", "is rospug connected",
                "what can rospug do")
     tool_schemas = TOOL_SCHEMAS

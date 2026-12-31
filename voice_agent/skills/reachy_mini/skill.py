@@ -39,6 +39,15 @@ class ReachyMiniSkill:
         "Reachy Mini persona app: robot connection, wake and sleep, camera, "
         "microphone, speaker, volume, and readiness."
     )
+    visual_description = (
+        "Reference image: a white tabletop robot with a smooth rounded body and a "
+        "wide rounded rectangular head. Two large black circular eyes sit in a "
+        "dark horizontal face panel. It has short side joints rather than long "
+        "walking legs. The paired black eyes and rounded white body are the "
+        "strongest cues."
+    )
+    visually_identifiable = True
+    visual_reference = "reachy_mini"
     target_aliases = ("reachy mini", "reachy-mini", "reachy")
     phrases = target_aliases
     tool_schemas = TOOL_SCHEMAS

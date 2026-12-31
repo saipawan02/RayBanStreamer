@@ -23,6 +23,7 @@ from jsonschema import Draft202012Validator
 from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
 from skills.registry import index_tools
 from vision import capture_frame
+from vision_references import reference_parts
 from workflow import ExecutionFlow, ToolFailure, ToolFramesResult, ToolImageResult, TransientModelError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,6 +162,10 @@ def spoken_reply(message: str) -> str:
         return "I couldn't confirm the result."
     plain = re.sub(r"\bTonyPi\b", "Tony Pie", plain, flags=re.IGNORECASE)
     plain = limit_agent_words(plain)
+    if len(plain) > 300:
+        prefix = plain[:299]
+        last_space = prefix.rfind(" ")
+        plain = (prefix[:last_space] if last_space > 180 else prefix).rstrip(" ,;:") + "."
     return plain if plain.endswith((".", "!", "?")) else plain + "."
 
 
@@ -201,9 +206,9 @@ class GeminiRouter:
                 "type": "function",
                 "name": "identify_device",
                 "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                               "For an unnamed robot request, call this before any robot tool.",
+                               "Use unclear if no single robot can be identified.",
                 "parameters": {"type": "object", "properties": {
-                    "target": {"type": "string", "enum": visual},
+                    "target": {"type": "string", "enum": [*visual, "unclear"]},
                     "answer": {"type": "string"},
                 }, "required": ["target", "answer"]},
             })
@@ -231,10 +236,14 @@ class GeminiRouter:
         )
         inputs: list[dict] = [{"type": "text", "text": command}]
         if frame is not None:
+            if visual and not named_targets:
+                inputs.append({"type": "text", "text": "Current glasses frame to identify:"})
             inputs.append({
                 "type": "image", "data": base64.b64encode(frame).decode("ascii"),
                 "mime_type": "image/jpeg",
             })
+            if visual and not named_targets:
+                inputs.extend(reference_parts(skills))
         steps_input = history or [*previous_turn_steps(recent_turns),
                                   {"type": "user_input", "content": inputs}]
         payload = {
@@ -399,7 +408,7 @@ class QwenRouter(GeminiRouter):
             raise GeminiError("Qwen returned no choices.")
         return choices[0].get("message") or {}
 
-    def _select_scope(self, command: str, skills, frame: bytes | None,
+    def _select_scope(self, command: str, skills,
                       glasses_available: bool, timeout: float) -> tuple[str, str]:
         index = [{
             "name": skill.identifier,
@@ -410,8 +419,10 @@ class QwenRouter(GeminiRouter):
         prompt = (
             "Classify a wearable assistant request before loading skill details. Return only JSON. "
             'Use {"scope":"conversation"} for ordinary conversation or general questions. '
-            'Use {"scope":"glasses_view"} when the user asks what the glasses camera sees. '
-            'For identifying an unnamed robot in the glasses view, use glasses_view. '
+            'Use {"scope":"glasses_view"} only for general scene questions that do '
+            'not ask about a robot. Use {"scope":"robot_view"} for any request about '
+            'an unnamed robot in the glasses view, including its identity, status, '
+            'capabilities, or an action; keep all visual robot candidates available. '
             'Use {"scope":"skill","skill":"name"} when one registered skill is needed. '
             'For conversation, include a short reply as {"scope":"conversation","answer":"..."}. '
             "If the user corrects an earlier visual identification, acknowledge their label "
@@ -420,15 +431,11 @@ class QwenRouter(GeminiRouter):
             f"Registry: {json.dumps(index, ensure_ascii=False)}\n"
             f"Glasses camera available: {glasses_available}"
         )
-        content = [{"type": "text", "text": command}]
-        if frame is not None:
-            content.append({"type": "image", "data": base64.b64encode(frame).decode(),
-                            "mime_type": "image/jpeg"})
         scope_payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": prompt},
-                         {"role": "user", "content": self._parts(content)}],
-            "stream": False, "max_tokens": 128,
+                         {"role": "user", "content": command}],
+            "stream": False, "max_tokens": 128, "temperature": 0,
         }
         if self.reasoning_effort:
             scope_payload["reasoning_effort"] = self.reasoning_effort
@@ -441,6 +448,8 @@ class QwenRouter(GeminiRouter):
             return "conversation", selection["answer"]
         if selection == {"scope": "glasses_view"} and glasses_available:
             return "glasses_view", ""
+        if selection == {"scope": "robot_view"} and (glasses_available or frame is not None):
+            return "robot_view", ""
         if (selection and selection.get("scope") == "skill"
                 and selection.get("skill") in {skill.identifier for skill in skills}):
             return selection["skill"], ""
@@ -462,18 +471,19 @@ class QwenRouter(GeminiRouter):
         require_first_tool = False
         if not history and len(skills) > 1:
             scope, scope_answer = self._select_scope(
-                command, skills, None if frame_wait else model_frame,
-                glasses_available, timeout)
+                command, skills, glasses_available or model_frame is not None, timeout)
+            record_event("model_scope", {"scope": scope, "skill": scope if scope not in {
+                "conversation", "glasses_view", "robot_view", "all"} else None})
             if scope == "conversation":
                 if scope_answer:
                     return {"answer": scope_answer}
                 skills = []
-            elif scope == "glasses_view":
-                skills = []
+            elif scope in {"glasses_view", "robot_view"}:
+                skills = [skill for skill in skills if visual_skill(skill)]
             elif scope != "all":
                 skills = [skill for skill in skills if skill.identifier == scope]
                 require_first_tool = bool(skills)
-            if frame_wait and (scope == "glasses_view" or
+            if frame_wait and (scope in {"glasses_view", "robot_view"} or
                                (scope != "conversation" and glasses_available and
                                 not named_visual_targets(command, all_skills))):
                 model_frame = self._model_image(frame_wait())
@@ -496,9 +506,9 @@ class QwenRouter(GeminiRouter):
         if skills and visual and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
                               "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                                             "For an unnamed robot request, call this before any robot tool.",
+                                             "Use unclear if no single robot can be identified.",
                           "parameters": {"type": "object", "properties": {
-                              "target": {"type": "string", "enum": visual},
+                              "target": {"type": "string", "enum": [*visual, "unclear"]},
                               "answer": {"type": "string"}}, "required": ["target", "answer"]}})
             if glasses_available:
                 tools.append({"type": "function", "name": "request_camera_view",
@@ -509,6 +519,9 @@ class QwenRouter(GeminiRouter):
                 tools.append({"type": "function", "name": "request_camera_view",
                               "description": "Read a fresh frame from the user's glasses camera.",
                               "parameters": {"type": "object", "properties": {}}})
+        if scope == "robot_view" and model_frame is not None and not history:
+            tools = [tool for tool in tools if tool["name"] == "identify_device"]
+            require_first_tool = bool(tools)
         streams = ", ".join(resource["name"] for skill in skills
                             for resource in getattr(skill, "stream_resources", ())
                             if resource.get("name"))
@@ -524,8 +537,12 @@ class QwenRouter(GeminiRouter):
         if not history:
             content = [{"type": "text", "text": command}]
             if model_frame is not None:
+                if visual and not named_visual_targets(command, all_skills):
+                    content.append({"type": "text", "text": "Current glasses frame to identify:"})
                 content.append({"type": "image", "data": base64.b64encode(model_frame).decode(),
                                 "mime_type": "image/jpeg"})
+                if visual and not named_visual_targets(command, all_skills):
+                    content.extend(reference_parts(skills))
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
         messages: list[dict] = [{"role": "system", "content": prompt}]
@@ -838,6 +855,8 @@ class VoiceAgent:
                     "look at it while speaking."
                 ), None
         if name == "identify_device" and frame:
+            if arguments.get("target") == "unclear":
+                return "I couldn't identify one robot in this frame. Which robot do you mean?", None
             named_targets = named_visual_targets(command_text, self.skills)
             if (len(named_targets) == 1
                     and arguments.get("target") != named_targets[0]):
@@ -852,16 +871,9 @@ class VoiceAgent:
             if skill and isinstance(answer, str):
                 if skill.connected:
                     self.active_visual_device = skill.identifier
-                    if identified_target is not None:
-                        identified_target["name"] = skill.identifier
-                    return answer[:160], None
-                connection = skill.start()
-                if skill.connected:
-                    self.active_visual_device = skill.identifier
-                    if identified_target is not None:
-                        identified_target["name"] = skill.identifier
-                result = f"{answer[:160]} {connection}" if skill.connected else ToolFailure(connection)
-                return result, None
+                if identified_target is not None:
+                    identified_target["name"] = skill.identifier
+                return answer[:160], None
         if not isinstance(name, str) or name not in self.tools:
             return ToolFailure("That action is unavailable. Please try again."), None
         skill, schema = self.tools[name]

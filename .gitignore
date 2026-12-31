@@ -49,6 +49,8 @@ nohup.out
 Screenshot*.png
 *.jpg
 *.jpeg
+!voice_agent/skills/robot_vision/references/*.jpg
+!voice_agent/skills/robot_vision/references/*.jpeg
 !refdocs/**/*.png
 
 # IDE

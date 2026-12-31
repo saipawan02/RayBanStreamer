@@ -72,13 +72,16 @@ TOOLS = [
 class TonyPiSkill:
     identifier = "tonypi"
     visually_identifiable = True
+    visual_reference = "tonypi"
     target_aliases = ("tonypi", "tony pi", "tony pie")
     description = (
-        "TonyPi robot with balance, walking, gestures, head controls and camera. "
-        "In the confirmed glasses image it appears small, white, and boxy."
+        "TonyPi humanoid robot with balance, walking, gestures, head controls and camera."
     )
     visual_description = (
-        "In the confirmed glasses image, TonyPi appears small, white, and boxy."
+        "Reference image: an upright white and black humanoid with a small rounded "
+        "camera head, two jointed arms, two long segmented legs with dark joints, "
+        "a white boxy torso, and broad white feet. The bipedal human shape distinguishes it "
+        "from the low four-legged RoSPug and the rounded tabletop Reachy Mini."
     )
 
     def __init__(self, base_url: str, *, dry_run: bool = False):

@@ -49,6 +49,17 @@ class ReachyMiniSkillTest(unittest.TestCase):
         self.assertEqual(read.call_args_list[1].args[0].full_url,
                          "http://192.0.2.2:8091/status")
 
+    def test_reachy_is_a_visual_target(self):
+        self.assertTrue(self.skill.visually_identifiable)
+        self.assertIn("black circular eyes", self.skill.visual_description)
+
+    def test_current_status_connected_field_is_recognized(self):
+        payload = '{"ready":false,"robot":{"connected":true,"awake":false}}'
+        with patch.object(self.skill.tools, "_read", return_value=payload):
+            state = self.skill.tools.status_data(Event())
+        self.assertFalse(state["robot"]["awake"])
+        self.assertTrue(self.skill.connected)
+
     def test_live_schema_rejects_invalid_volume_before_dispatch(self):
         discovered = [{"name": "set_volume", "description": "Set volume", "input_schema": {
             "type": "object", "properties": {"volume": {"type": "integer", "minimum": 0,

@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 from agent import (GeminiError, GeminiRouter, TransientGeminiError,
                    previous_turn_steps, visual_skill)
 from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
+from vision_references import reference_parts
 
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 
@@ -45,9 +46,9 @@ class ClaudeRouter(GeminiRouter):
         if visual and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
                           "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                                         "For an unnamed robot request, call this before any robot tool.",
+                                         "Use unclear if no single robot can be identified.",
                           "parameters": {"type": "object", "properties": {
-                              "target": {"type": "string", "enum": visual},
+                              "target": {"type": "string", "enum": [*visual, "unclear"]},
                               "answer": {"type": "string"}}, "required": ["target", "answer"]}})
             if glasses_available:
                 tools.append({"type": "function", "name": "request_camera_view",
@@ -68,8 +69,12 @@ class ClaudeRouter(GeminiRouter):
         if not history:
             content = [{"type": "text", "text": command}]
             if frame is not None:
+                if visual and not named_visual_targets(command, skills):
+                    content.append({"type": "text", "text": "Current glasses frame to identify:"})
                 content.append({"type": "image", "data": base64.b64encode(frame).decode(),
                                 "mime_type": "image/jpeg"})
+                if visual and not named_visual_targets(command, skills):
+                    content.extend(reference_parts(skills))
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
         messages: list[dict] = []

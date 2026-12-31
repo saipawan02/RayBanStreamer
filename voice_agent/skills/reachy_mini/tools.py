@@ -62,7 +62,8 @@ class ReachyMiniTools:
             return ToolFailure(f"Could not read Reachy Mini status: {type(error).__name__}")
         if not isinstance(state, dict) or not isinstance(state.get("robot"), dict):
             return ToolFailure("Reachy Mini returned an invalid status.")
-        self.robot_connected = bool(state["robot"].get("linked"))
+        robot = state["robot"]
+        self.robot_connected = bool(robot.get("connected", robot.get("linked", False)))
         return state
 
     def status(self, cancel: Event) -> str:

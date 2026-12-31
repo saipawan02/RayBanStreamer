@@ -88,8 +88,8 @@ class RoSPugTools:
             return "Dry run: would call RoSPug MCP robot_status."
         try:
             result = asyncio.run(self._call("robot_status", {}))
-        except Exception as error:
-            return ToolFailure(f"Could not reach RoSPug MCP status: {type(error).__name__}")
+        except Exception:
+            return ToolFailure("RoSPug status service is unreachable.")
         return self._result("robot_status", result)
 
     async def _call(self, name: str, arguments: dict) -> object:
