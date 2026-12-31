@@ -201,7 +201,8 @@ class GeminiRouter:
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
-        if visual and (glasses_available or frame is not None):
+        named_targets = named_visual_targets(command, skills)
+        if visual and not named_targets and (glasses_available or frame is not None):
             tools.append({
                 "type": "function",
                 "name": "identify_device",
@@ -219,7 +220,6 @@ class GeminiRouter:
                     "parameters": {"type": "object", "properties": {}},
                 })
         descriptions = skill_catalog(skills)
-        named_targets = named_visual_targets(command, skills)
         streams = ", ".join(
             resource["name"] for skill in skills
             for resource in getattr(skill, "stream_resources", ()) if resource.get("name")
@@ -235,7 +235,7 @@ class GeminiRouter:
             f"Published stream names: {streams or 'none'}.\nRegistered skills:\n{descriptions}"
         )
         inputs: list[dict] = [{"type": "text", "text": command}]
-        if frame is not None:
+        if frame is not None and not named_targets:
             if visual and not named_targets:
                 inputs.append({"type": "text", "text": "Current glasses frame to identify:"})
             inputs.append({
@@ -277,18 +277,18 @@ class GeminiRouter:
             raise GeminiError("Gemini returned an unreadable response.") from error
         steps = result.get("steps", [])
         calls = [step for step in steps if step.get("type") == "function_call"]
+        progress = " ".join(
+            part["text"] for step in steps if step.get("type") == "model_output"
+            for part in step.get("content", []) if part.get("type") == "text" and part.get("text")
+        ).strip()
         if calls:
             if any(not isinstance(call.get("id"), str) or not call["id"] for call in calls):
                 raise GeminiError("Gemini returned a tool call without a call ID.")
             continuation = [*steps_input, *steps]
             if len(calls) == 1:
-                return {**calls[0], "history": continuation}
-            return {"calls": calls, "history": continuation}
-        reply = " ".join(
-            part["text"] for step in steps if step.get("type") == "model_output"
-            for part in step.get("content", []) if part.get("type") == "text" and part.get("text")
-        )
-        return {"answer": reply} if reply else None
+                return {**calls[0], "history": continuation, "progress": progress}
+            return {"calls": calls, "history": continuation, "progress": progress}
+        return {"answer": progress} if progress else None
 
 
 class QwenRouter(GeminiRouter):
@@ -465,13 +465,16 @@ class QwenRouter(GeminiRouter):
         frame_wait=None,
     ) -> dict | None:
         all_skills = skills
-        model_frame = self._model_image(frame)
+        named_targets = named_visual_targets(command, all_skills)
+        model_frame = self._model_image(frame) if not named_targets else None
         scope = None
         scope_answer = ""
         require_first_tool = False
         if not history and len(skills) > 1:
             scope, scope_answer = self._select_scope(
                 command, skills, glasses_available or model_frame is not None, timeout)
+            if len(named_targets) == 1 and scope in {"glasses_view", "robot_view"}:
+                scope = named_targets[0]
             record_event("model_scope", {"scope": scope, "skill": scope if scope not in {
                 "conversation", "glasses_view", "robot_view", "all"} else None})
             if scope == "conversation":
@@ -483,9 +486,9 @@ class QwenRouter(GeminiRouter):
             elif scope != "all":
                 skills = [skill for skill in skills if skill.identifier == scope]
                 require_first_tool = bool(skills)
-            if frame_wait and (scope in {"glasses_view", "robot_view"} or
+            if frame_wait and not named_targets and (scope in {"glasses_view", "robot_view"} or
                                (scope != "conversation" and glasses_available and
-                                not named_visual_targets(command, all_skills))):
+                                not named_targets)):
                 model_frame = self._model_image(frame_wait())
         elif history and len(skills) > 1:
             previous_calls = [item for item in history if item.get("type") == "function_call"]
@@ -503,7 +506,7 @@ class QwenRouter(GeminiRouter):
                     skills = [skill for skill in skills if skill.identifier == owner]
         tools = [schema for skill in skills for schema in skill.tool_schemas]
         visual = [skill.identifier for skill in skills if visual_skill(skill)]
-        if skills and visual and (glasses_available or frame is not None):
+        if skills and visual and not named_targets and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
                               "description": "Identify one clearly visible registered robot in the current glasses frame. "
                                              "Use unclear if no single robot can be identified.",
@@ -527,7 +530,7 @@ class QwenRouter(GeminiRouter):
                             if resource.get("name"))
         prompt = (f"{SYSTEM_PROMPT}\n\nConnected visual device: {connected or 'none'} "
                   "(connection state is not target selection).\n"
-                  f"Robots named in this request: {', '.join(named_visual_targets(command, all_skills)) or 'none'}. "
+                  f"Robots named in this request: {', '.join(named_targets) or 'none'}. "
                   "Use a named robot's tools for its robot requests.\n"
                   f"Most recent camera viewpoint: {recent_view or 'none'}. "
                   "This identifies the source of the previous view, not a current image.\n"
@@ -537,11 +540,11 @@ class QwenRouter(GeminiRouter):
         if not history:
             content = [{"type": "text", "text": command}]
             if model_frame is not None:
-                if visual and not named_visual_targets(command, all_skills):
+                if visual and not named_targets:
                     content.append({"type": "text", "text": "Current glasses frame to identify:"})
                 content.append({"type": "image", "data": base64.b64encode(model_frame).decode(),
                                 "mime_type": "image/jpeg"})
-                if visual and not named_visual_targets(command, all_skills):
+                if visual and not named_targets:
                     content.extend(reference_parts(skills))
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
@@ -561,8 +564,8 @@ class QwenRouter(GeminiRouter):
                     "id": item["id"], "type": "function", "function": {
                         "name": item["name"], "arguments": json.dumps(item["arguments"]),
                     }}
-                if messages[-1].get("role") == "assistant" and "tool_calls" in messages[-1]:
-                    messages[-1]["tool_calls"].append(tool_call)
+                if messages[-1].get("role") == "assistant":
+                    messages[-1].setdefault("tool_calls", []).append(tool_call)
                 else:
                     messages.append({"role": "assistant", "content": None,
                                      "tool_calls": [tool_call]})
@@ -586,6 +589,11 @@ class QwenRouter(GeminiRouter):
             if require_first_tool:
                 payload["tool_choice"] = "required"
         message = self._complete(payload, timeout)
+        progress = message.get("content") or ""
+        if isinstance(progress, list):
+            progress = " ".join(part.get("text", "") for part in progress
+                                if isinstance(part, dict))
+        progress = progress.strip() if isinstance(progress, str) else ""
         calls = []
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
@@ -598,14 +606,13 @@ class QwenRouter(GeminiRouter):
             calls.append({"type": "function_call", "id": call["id"],
                           "name": function.get("name"), "arguments": arguments})
         if calls:
-            continuation = [*history, *calls]
+            commentary = ([{"type": "model_output", "content": [{"type": "text", "text": progress}]}]
+                          if progress else [])
+            continuation = [*history, *commentary, *calls]
             if len(calls) == 1:
-                return {**calls[0], "history": continuation}
-            return {"calls": calls, "history": continuation}
-        answer = message.get("content") or ""
-        if isinstance(answer, list):
-            answer = " ".join(part.get("text", "") for part in answer if isinstance(part, dict))
-        return {"answer": answer} if answer else None
+                return {**calls[0], "history": continuation, "progress": progress}
+            return {"calls": calls, "history": continuation, "progress": progress}
+        return {"answer": progress} if progress else None
 
 class VoiceAgent:
     def __init__(
@@ -785,18 +792,27 @@ class VoiceAgent:
         recent_turns = tuple(self.recent_turns)
         identified_target: dict[str, str | None] = {"name": None}
         selected_frame: bytes | None = None
+        progress_count = 0
         def await_frame():
             nonlocal selected_frame
             selected_frame = frame_wait() if frame_wait is not None else None
             return selected_frame
         def emit(kind: str, data: dict) -> None:
+            nonlocal progress_count
             if kind == "workflow_started":
                 self._trace_run_id = data["run_id"]
             record_event(kind, trace_value({**data, "run_id": data.get("run_id", self._trace_run_id)}))
+            if (kind == "workflow_progress" and from_glasses and not cancel.is_set()
+                    and progress_count < 3):
+                progress = limit_agent_words(clean_agent_text(data["text"]), maximum=24)
+                if progress:
+                    progress_count += 1
+                    self._speak(progress)
 
         def decide(view, history, timeout):
             route_options = {"frame_wait": await_frame} if (
                 isinstance(self.router, QwenRouter) and not history and frame_wait is not None
+                and not named_visual_targets(command_text, self.skills)
             ) else {}
             decision = self.router.route(
                 command_text, self.skills, connected=self._connected_device(), frame=view,
@@ -843,6 +859,10 @@ class VoiceAgent:
         arguments = decision.get("arguments")
         if not isinstance(arguments, dict):
             return ToolFailure("Gemini returned invalid tool arguments. Please try again."), None
+        if name in {"request_camera_view", "identify_device"} and named_visual_targets(
+            command_text, self.skills
+        ):
+            return ToolFailure("Use the robot named in the request without identifying it from the glasses."), None
         if name == "request_camera_view" and not arguments:
             try:
                 image = self._camera_frame()

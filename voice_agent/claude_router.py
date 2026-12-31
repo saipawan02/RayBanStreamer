@@ -134,6 +134,8 @@ class ClaudeRouter(GeminiRouter):
             raise GeminiError("Claude's response exceeded the configured token limit.")
         content = result.get("content") or []
         calls = []
+        progress = " ".join(block.get("text", "") for block in content
+                            if block.get("type") == "text").strip()
         for block in content:
             if block.get("type") == "tool_use":
                 if not isinstance(block.get("id"), str) or not block["id"] or not isinstance(
@@ -143,10 +145,10 @@ class ClaudeRouter(GeminiRouter):
                 calls.append({"type": "function_call", "id": block["id"],
                               "name": block["name"], "arguments": block["input"]})
         if calls:
-            continuation = [*history, *calls]
+            commentary = ([{"type": "model_output", "content": [{"type": "text", "text": progress}]}]
+                          if progress else [])
+            continuation = [*history, *commentary, *calls]
             if len(calls) == 1:
-                return {**calls[0], "history": continuation}
-            return {"calls": calls, "history": continuation}
-        answer = " ".join(block.get("text", "") for block in content
-                          if block.get("type") == "text").strip()
-        return {"answer": answer} if answer else None
+                return {**calls[0], "history": continuation, "progress": progress}
+            return {"calls": calls, "history": continuation, "progress": progress}
+        return {"answer": progress} if progress else None

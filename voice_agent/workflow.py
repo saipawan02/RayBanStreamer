@@ -168,6 +168,19 @@ class ExecutionFlow:
             return {"reply": "Gemini repeated a tool call. I stopped the workflow.", "outcome": "duplicate_call"}
         if self.max_steps is not None and len(calls) > self.max_steps - state["steps"]:
             return {"reply": "I reached the action limit. " + state["last_result"], "outcome": "step_limit"}
+        candidate = decision.get("progress")
+        user_progress = (candidate.strip() if isinstance(candidate, str)
+                         and len(candidate.split()) <= 24 else "")
+        progress = "I'm checking that now." if not state["history"] else ""
+        if state["history"] and state["history"][-1].get("type") == "function_result":
+            last_result = state["history"][-1]
+            if (last_result.get("name") == "identify_device"
+                    and last_result.get("arguments", {}).get("target") != "unclear"):
+                progress = state["last_result"]
+            else:
+                progress = user_progress or "I'm checking the next step."
+        if progress:
+            ctx["emit"]("workflow_progress", {"run_id": ctx["run_id"], "text": progress})
         return {
             "decision": calls[0],
             "pending": calls[1:],
@@ -215,7 +228,8 @@ class ExecutionFlow:
                 })
         updates["history"] = [*state["history"], {
             "type": "function_result", "name": decision["name"],
-            "call_id": decision["id"], "result": content,
+            "call_id": decision["id"], "arguments": decision.get("arguments", {}),
+            "result": content,
         }]
         if isinstance(new_frame, bytes):
             updates["frame"] = new_frame

@@ -33,9 +33,11 @@ class TraceEventsTests(unittest.TestCase):
         call = next(data for kind, data in events if kind == "tool_call")
         finished = next(data for kind, data in events if kind == "tool_finished")
         response = next(data for kind, data in events if kind == "response")
+        progress = next(data for kind, data in events if kind == "workflow_progress")
         self.assertEqual(call["arguments"], {"unit": "minutes"})
         self.assertEqual(finished["result"], "Five minutes remain.")
         self.assertEqual(response["text"], reply)
+        self.assertEqual(progress["text"], "I'm checking that now.")
         self.assertEqual({started["run_id"], call["run_id"], finished["run_id"],
                           response["run_id"]}, {started["run_id"]})
 

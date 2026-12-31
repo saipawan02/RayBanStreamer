@@ -57,6 +57,32 @@ class QwenLazyRoutingTests(unittest.TestCase):
         self.assertEqual(final_payload["max_tokens"], 512)
         self.assertEqual(final_payload["tool_choice"], "required")
 
+    def test_tool_call_keeps_user_facing_progress(self):
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"skill","skill":"tonypi"}'},
+            {"content": "I'll check TonyPi's status.", "tool_calls": [{
+                "id": "call-1", "function": {
+                    "name": "tonypi_call_tool", "arguments": "{}",
+                },
+            }]},
+        ]):
+            decision = self.router.route("TonyPi status", self.skills, connected=None,
+                                         frame=None, glasses_available=False)
+        self.assertEqual(decision["progress"], "I'll check TonyPi's status.")
+        self.assertEqual(decision["history"][-2]["type"], "model_output")
+        self.assertEqual(decision["history"][-1]["type"], "function_call")
+        history = [*decision["history"], {
+            "type": "function_result", "name": "tonypi_call_tool", "call_id": "call-1",
+            "result": [{"type": "text", "text": "TonyPi is balancing."}],
+        }]
+        with patch.object(self.router, "_complete", return_value={"content": "Done."}) as complete:
+            self.router.route("TonyPi status", self.skills, connected=None,
+                              frame=None, history=history, glasses_available=False)
+        assistant = next(message for message in complete.call_args.args[0]["messages"]
+                         if message["role"] == "assistant")
+        self.assertEqual(assistant["content"], "I'll check TonyPi's status.")
+        self.assertEqual(assistant["tool_calls"][0]["function"]["name"], "tonypi_call_tool")
+
     def test_follow_up_can_answer_after_required_tool_result(self):
         history = [
             {"type": "user_input", "content": [{"type": "text", "text": "TonyPi status"}]},
@@ -90,6 +116,23 @@ class QwenLazyRoutingTests(unittest.TestCase):
             result = self.router.route("hi", self.skills, connected=None, frame=None,
                                        frame_wait=lambda: self.fail("photo was requested"))
         self.assertEqual(result, {"answer": "Hello"})
+
+    def test_named_robot_ignores_visual_scope_and_does_not_request_photo(self):
+        self.skills[0].visually_identifiable = True
+        with patch.object(self.router, "_complete", side_effect=[
+            {"content": '{"scope":"robot_view"}'},
+            {"tool_calls": [{"id": "call-1", "function": {
+                "name": "tonypi_call_tool", "arguments": "{}",
+            }}]},
+        ]) as complete:
+            result = self.router.route("TonyPi status", self.skills, connected=None,
+                                       frame=b"\xff\xd8photo\xff\xd9",
+                                       frame_wait=lambda: self.fail("photo requested"))
+        self.assertEqual(result["name"], "tonypi_call_tool")
+        payload = complete.call_args_list[1].args[0]
+        self.assertEqual([tool["function"]["name"] for tool in payload["tools"]],
+                         ["tonypi_call_tool"])
+        self.assertNotIn("image_url", str(payload["messages"]))
 
     def test_scope_does_not_classify_the_camera_frame(self):
         with patch.object(self.router, "_complete", side_effect=[

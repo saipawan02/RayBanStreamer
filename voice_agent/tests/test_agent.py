@@ -209,6 +209,45 @@ class AgentTests(unittest.TestCase):
             release.set()
             live_agent.feedback_queue.join()
 
+    def test_glasses_hear_progress_before_final_reply(self):
+        live_agent = module.VoiceAgent(self.router, self.skill, feedback=True)
+        spoken = []
+        with patch.object(module, "get_json", return_value={"sessions": ["session-one"]}), \
+             patch.object(live_agent, "_send_feedback",
+                          side_effect=lambda _session, text: spoken.append(text)):
+            reply = live_agent.handle_command("wave", epoch=live_agent.command_epoch,
+                                              source="phone", frame=b"jpeg frame")
+            live_agent.feedback_queue.join()
+        self.assertEqual(reply, "TonyPi would wave.")
+        self.assertEqual(spoken, ["I'm checking that now.", "That is Tony Pie.",
+                                  "Tony Pie would wave."])
+
+    def test_glasses_hear_model_progress_between_tool_steps(self):
+        tools = [
+            {"type": "function", "name": name, "description": name,
+             "parameters": {"type": "object", "properties": {}}}
+            for name in ("read_timer", "read_setting")
+        ]
+        skill = SimpleNamespace(identifier="clock", tool_schemas=tools,
+                                execute=Mock(side_effect=["Five minutes remain.", "Setting is on."]))
+        route = Mock(side_effect=[
+            {"name": "read_timer", "id": "one", "arguments": {},
+             "progress": "The timer is already checked."},
+            {"name": "read_setting", "id": "two", "arguments": {},
+             "progress": "The timer has five minutes left. I'll check the setting."},
+            {"answer": "Five minutes remain, and the setting is on."},
+        ])
+        agent = module.VoiceAgent(SimpleNamespace(route=route), skill, feedback=True)
+        spoken = []
+        with patch.object(module, "get_json", return_value={"sessions": ["session-one"]}), \
+             patch.object(agent, "_send_feedback",
+                          side_effect=lambda _session, text: spoken.append(text)):
+            agent.handle_command("check both", epoch=agent.command_epoch, source="phone")
+            agent.feedback_queue.join()
+        self.assertEqual(spoken, ["I'm checking that now.",
+                                  "The timer has five minutes left. I'll check the setting.",
+                                  "Five minutes remain, and the setting is on."])
+
     def test_spoken_reply_keeps_details_within_word_limit(self):
         message = ("RoSPug is reachable and online at IP `192.168.1.5:8765`. "
                    "Here is its live status:\n- **Navigation:** active and localized.\n" * 20)
@@ -367,6 +406,21 @@ class AgentTests(unittest.TestCase):
 
 
 class GeminiTests(unittest.TestCase):
+    def test_named_robot_ignores_attached_glasses_frame(self):
+        skill = TonyPiSkill("192.168.1.9", dry_run=True)
+        response = {"steps": [{"type": "model_output", "content": [
+            {"type": "text", "text": "TonyPi is available."},
+        ]}]}
+        with patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(
+                json.dumps(response).encode())
+            module.GeminiRouter("test-key", "test-model").route(
+                "TonyPi status", [skill], connected=None,
+                frame=b"\xff\xd8photo\xff\xd9", glasses_available=True)
+        payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual([part["type"] for part in payload["input"][-1]["content"]], ["text"])
+        self.assertNotIn("request_camera_view", {tool["name"] for tool in payload["tools"]})
+
     def test_follow_up_keeps_tonypi_view_without_offering_unavailable_glasses_camera(self):
         skill = TonyPiSkill("192.168.1.9", dry_run=True)
         router = module.GeminiRouter("test-key", "test-model")
