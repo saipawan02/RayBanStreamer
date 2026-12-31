@@ -209,6 +209,17 @@ server requires bearer authentication. Include `pugruns` in `VOICE_AGENT_SKILLS`
 if you restrict enabled skills. Archived snapshots are labeled as historical
 views and do not change the agent's live camera viewpoint.
 
+## Reachy Mini configuration
+
+The `reachy_mini` package uses `REACHY_MINI_URL` (default
+`http://192.168.1.2:8091`). It reads `/skill.md`, checks `/status`, and discovers
+the nine control tools at the streamable HTTP `/mcp` endpoint. The registered skill
+is named `reachy-mini`; add `reachy_mini` to `VOICE_AGENT_SKILLS` if you restrict
+loaded packages. The wrapper validates arguments against live MCP schemas and
+checks status before and after settings changes. Reconnect, wake, and sleep wait
+for a confirmed result. Set `REACHY_MINI_TOKEN` only if the app is later configured
+to require bearer authentication. The robot must be reachable from the agent host.
+
 ## Test without moving TonyPi
 
 ```bash

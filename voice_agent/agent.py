@@ -459,6 +459,7 @@ class QwenRouter(GeminiRouter):
         model_frame = self._model_image(frame)
         scope = None
         scope_answer = ""
+        require_first_tool = False
         if not history and len(skills) > 1:
             scope, scope_answer = self._select_scope(
                 command, skills, None if frame_wait else model_frame,
@@ -471,6 +472,7 @@ class QwenRouter(GeminiRouter):
                 skills = []
             elif scope != "all":
                 skills = [skill for skill in skills if skill.identifier == scope]
+                require_first_tool = bool(skills)
             if frame_wait and (scope == "glasses_view" or
                                (scope != "conversation" and glasses_available and
                                 not named_visual_targets(command, all_skills))):
@@ -490,7 +492,7 @@ class QwenRouter(GeminiRouter):
                 if owner:
                     skills = [skill for skill in skills if skill.identifier == owner]
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in all_skills if visual_skill(skill)]
+        visual = [skill.identifier for skill in skills if visual_skill(skill)]
         if skills and visual and (glasses_available or frame is not None):
             tools.append({"type": "function", "name": "identify_device",
                               "description": "Identify one clearly visible registered robot in the current glasses frame. "
@@ -564,6 +566,8 @@ class QwenRouter(GeminiRouter):
             payload["tools"] = [{"type": "function", "function": {
                 "name": tool["name"], "description": tool["description"],
                 "parameters": tool["parameters"]}} for tool in tools]
+            if require_first_tool:
+                payload["tool_choice"] = "required"
         message = self._complete(payload, timeout)
         calls = []
         for call in message.get("tool_calls") or []:
@@ -883,6 +887,9 @@ class VoiceAgent:
                 None,
             )
         parameters = schema.get("parameters", {})
+        normalize = getattr(skill, "normalize_arguments", None)
+        if normalize:
+            arguments = normalize(name, arguments)
         properties = parameters.get("properties", {})
         if (set(arguments) - properties.keys()
                 or set(parameters.get("required", ())) - arguments.keys()):

@@ -53,6 +53,22 @@ class QwenLazyRoutingTests(unittest.TestCase):
         self.assertIn("Instructions for tonypi", final_payload["messages"][0]["content"])
         self.assertNotIn("Instructions for rospug", final_payload["messages"][0]["content"])
         self.assertEqual(final_payload["max_tokens"], 512)
+        self.assertEqual(final_payload["tool_choice"], "required")
+
+    def test_follow_up_can_answer_after_required_tool_result(self):
+        history = [
+            {"type": "user_input", "content": [{"type": "text", "text": "TonyPi status"}]},
+            {"type": "function_call", "id": "call-1", "name": "tonypi_call_tool",
+             "arguments": {"tool_name": "balance_status", "arguments": {}}},
+            {"type": "function_result", "call_id": "call-1", "name": "tonypi_call_tool",
+             "result": [{"type": "text", "text": "TonyPi is balancing."}]},
+        ]
+        response = {"content": "TonyPi is balancing."}
+        with patch.object(self.router, "_complete", return_value=response) as complete:
+            result = self.router.route("TonyPi status", self.skills, connected=None,
+                                       frame=None, history=history, glasses_available=False)
+        self.assertEqual(result, {"answer": "TonyPi is balancing."})
+        self.assertNotIn("tool_choice", complete.call_args.args[0])
 
     def test_invalid_scope_uses_full_router(self):
         with patch.object(self.router, "_complete", side_effect=[
