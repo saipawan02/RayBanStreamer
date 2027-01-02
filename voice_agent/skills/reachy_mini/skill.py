@@ -48,7 +48,10 @@ class ReachyMiniSkill:
     )
     visually_identifiable = True
     visual_reference = "reachy_mini"
-    target_aliases = ("reachy mini", "reachy-mini", "reachy")
+    target_aliases = (
+        "reachy mini", "reachy-mini", "reachy", "richie", "richie mini",
+        "richie minnie", "richimini",
+    )
     phrases = target_aliases
     tool_schemas = TOOL_SCHEMAS
 

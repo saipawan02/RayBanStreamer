@@ -45,6 +45,7 @@ session_state: dict[str, dict] = {}
 
 class SpeakRequest(BaseModel):
     text: str = Field(min_length=1, max_length=300)
+    final: bool = True  # False for progress updates
 
 
 class ControlConnection:
@@ -94,7 +95,9 @@ async def speak_to_session(session_id: str, request: SpeakRequest):
     connection.pending[message_id] = result
     try:
         async with connection.send_lock:
-            await connection.websocket.send_json({"type": "speak", "id": message_id, "text": request.text})
+            await connection.websocket.send_json({
+                "type": "speak", "id": message_id, "text": request.text, "final": request.final,
+            })
         playback_status = await asyncio.wait_for(result, timeout=45)
         if playback_status != "played":
             raise HTTPException(status_code=502, detail="App could not play the message")

@@ -39,10 +39,15 @@ class FakeRouter:
     def __init__(self):
         self.target = "tonypi"
         self.calls = []
+        self.identified = []
+
+    def identify(self, frame, skills, timeout=30):
+        self.identified.append(frame)
+        return None if self.target == "none" else self.target
 
     def route(
         self, command, skills, *, connected, frame, history, timeout,
-        recent_view=None, glasses_available=True, recent_turns=(),
+        recent_view=None, glasses_available=True, recent_turns=(), current_robot=None,
     ):
         self.calls.append((command, connected, frame))
         if history:
@@ -61,22 +66,90 @@ class FakeRouter:
         if frame is None and "tonypi" not in command.lower():
             return {"answer": "Which robot do you mean? Say its name or look at it while speaking."}
         if "wave" in command:
-            if self.target == "none":
-                return {"answer": "I'm not sure which robot you mean."}
             if "tonypi" not in command.lower():
                 return {"name": "identify_device",
-                        "arguments": {"target": self.target, "answer": "That is TonyPi."},
+                        "arguments": {},
                         "id": "identify-1", "history": []}
             return {"name": "tonypi_call_tool", "arguments": {"tool_name": "do_action", "arguments": {"name": "wave"}},
                     "id": "wave-1", "history": []}
         return {
             "name": "identify_device",
-            "arguments": {"target": self.target, "answer": "That is TonyPi."},
+            "arguments": {},
             "id": "identify-1", "history": [],
         }
 
 
 class AgentTests(unittest.TestCase):
+    def test_model_confirmed_robot_name_reaches_its_tool_without_identification(self):
+        decisions = [
+            {"name": "tonypi_call_tool", "arguments": {
+                "tool_name": "balance_status", "arguments": {},
+            }, "id": "status-1", "selected_robot": "tonypi"},
+            {"answer": "TonyPi is ready."},
+        ]
+        with patch.object(self.router, "route", side_effect=decisions), \
+                patch.object(self.agent, "_apply_decision", return_value=("ready", None)) as apply:
+            reply = self.agent.handle_command(
+                "Check Tony P's status", epoch=self.agent.command_epoch, source="text")
+        self.assertEqual(reply, "TonyPi is ready.")
+        self.assertEqual(apply.call_args.kwargs["identified_target"]["name"], "tonypi")
+
+    def test_wake_only_speaks_greeting(self):
+        with patch.object(self.agent, "_speak") as speak:
+            self.agent.start_conversation()
+        speak.assert_called_once_with("Hi, what would you like to do?")
+        self.assertGreater(self.agent.conversation_until, time.monotonic())
+
+    def test_greeting_playback_starts_idle_window_even_after_delay(self):
+        self.agent.session_id = "session-one"
+        self.agent.conversation_until = time.monotonic() - 1
+        with patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(b'{"status":"played"}')
+            self.agent._send_feedback("session-one", "Hi, what would you like to do?")
+        self.assertGreater(self.agent.conversation_until, time.monotonic())
+
+    def test_model_judges_the_closing_with_the_last_reply(self):
+        self.agent._speak("Anything else?")
+        with patch.object(self.router, "ends_conversation", create=True, return_value=True) as check:
+            self.assertTrue(self.agent.wants_to_end("Nope"))
+        self.assertEqual(check.call_args.args[:2], ("Nope", "Anything else?"))
+
+    def test_conversation_stays_open_when_the_closing_check_fails(self):
+        with patch.object(self.router, "ends_conversation", create=True,
+                          side_effect=module.TransientGeminiError("slow")):
+            self.assertFalse(self.agent.wants_to_end("thanks"))
+
+    def test_phone_conversation_waits_for_a_sentence_already_started(self):
+        self.agent.session_id = "session-one"
+        self.agent.speech_backend = "meta_dat"
+        self.agent.conversation_until = time.monotonic() + 1
+        with patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(b'{"status":"played"}')
+            self.agent._send_feedback("session-one", "Done.")
+        self.assertGreater(self.agent.conversation_until - time.monotonic(),
+                           module.CONVERSATION_IDLE_SECONDS + 15)
+
+    def test_progress_playback_does_not_start_idle_window(self):
+        self.agent.session_id = "session-one"
+        deadline = time.monotonic() + 100
+        self.agent.conversation_until = deadline
+        with patch.object(module, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value = io.BytesIO(b'{"status":"played"}')
+            self.agent._send_feedback("session-one", "Checking now.", final=False)
+        self.assertEqual(self.agent.conversation_until, deadline)
+        self.assertFalse(json.loads(open_url.call_args.args[0].data)["final"])
+
+    def test_end_conversation_clears_turns_without_changing_glasses_session(self):
+        self.agent.start_conversation()
+        self.agent.recent_turns.append(("Reachy status", "Reachy is awake."))
+        session = self.agent.session_id
+        with patch.object(self.agent, "_speak") as speak:
+            self.agent.end_conversation()
+        self.assertEqual(self.agent.session_id, session)
+        self.assertFalse(self.agent.recent_turns)
+        self.assertEqual(self.agent.conversation_until, 0)
+        speak.assert_called_once()
+
     def test_phone_command_enables_spoken_feedback(self):
         with patch.object(self.agent, "_dispatch", return_value="Hello"), \
                 patch.object(self.agent, "_speak") as speak:
@@ -101,7 +174,7 @@ class AgentTests(unittest.TestCase):
     def test_identification_does_not_probe_status_before_follow_up(self):
         self.assertIsNone(self.agent.handle_transcript("what is this"))
         with patch.object(self.skill, "start", side_effect=AssertionError("status probe")):
-            self.assertEqual("That is TonyPi.", self.agent.handle_command(
+            self.assertEqual("This robot is tonypi.", self.agent.handle_command(
                 "what is this", epoch=self.agent.command_epoch, frame=b"jpeg frame"))
         self.assertFalse(self.skill.connected)
         self.assertEqual(self.captures, [])
@@ -114,14 +187,12 @@ class AgentTests(unittest.TestCase):
 
     def test_visual_identification_can_continue_to_requested_status(self):
         identified = {"name": None}
-        decision = {"name": "identify_device", "arguments": {
-            "target": "tonypi", "answer": "That is TonyPi.",
-        }}
+        decision = {"name": "identify_device", "arguments": {}}
         result, _ = self.agent._apply_decision(
             decision, b"current frame", "status of this robot", threading.Event(),
             from_glasses=False, identified_target=identified,
         )
-        self.assertEqual(result, "That is TonyPi.")
+        self.assertEqual(result, "This robot is tonypi.")
         self.assertEqual(identified["name"], "tonypi")
         self.assertFalse(self.skill.connected)
         status, _ = self.agent._apply_decision(
@@ -145,7 +216,7 @@ class AgentTests(unittest.TestCase):
         self.router.target = "none"
         with patch.object(self.skill, "start") as connect, \
              patch.object(self.skill.tools, "call") as send:
-            self.assertIn("not sure which robot", self.agent.handle_command(
+            self.assertIn("Which robot do you mean?", self.agent.handle_command(
                 "wave", epoch=self.agent.command_epoch, frame=b"unclear frame"))
             connect.assert_not_called()
             send.assert_not_called()
@@ -155,6 +226,8 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
         self.assertFalse(self.skill.connected)
         self.agent.handle_transcript("Hey Glasses, connect TonyPi")
+        self.assertTrue(self.skill.connected)
+        self.agent.conversation_robot = None  # A connection alone never selects a robot.
         self.assertIn("Which robot", self.agent.handle_transcript("Hey Glasses, wave"))
 
     def test_invalid_action_is_rejected_before_connection(self):
@@ -186,9 +259,8 @@ class AgentTests(unittest.TestCase):
         send.assert_not_called()
 
     def test_unclear_robot_identification_asks_instead_of_acting(self):
-        decision = {"name": "identify_device", "arguments": {
-            "target": "unclear", "answer": "I am not sure.",
-        }}
+        self.router.target = "none"
+        decision = {"name": "identify_device", "arguments": {}}
         with patch.object(self.skill.tools, "call") as send:
             result, frame = self.agent._apply_decision(
                 decision, b"current frame", "wave", threading.Event(), from_glasses=False,
@@ -200,7 +272,7 @@ class AgentTests(unittest.TestCase):
     def test_feedback_does_not_block_next_command(self):
         live_agent = module.VoiceAgent(self.router, self.skill, feedback=True)
         release = threading.Event()
-        with patch.object(live_agent, "_send_feedback", side_effect=lambda *_: release.wait(2)):
+        with patch.object(live_agent, "_send_feedback", side_effect=lambda *_, **__: release.wait(2)):
             start = time.monotonic()
             self.assertEqual(live_agent.handle_transcript("Hey Glasses, connect TonyPi"), "TonyPi is balancing (dry run).")
             self.assertEqual(live_agent.handle_transcript("Hey Glasses, TonyPi status"),
@@ -214,15 +286,100 @@ class AgentTests(unittest.TestCase):
         spoken = []
         with patch.object(module, "get_json", return_value={"sessions": ["session-one"]}), \
              patch.object(live_agent, "_send_feedback",
-                          side_effect=lambda _session, text: spoken.append(text)):
+                          side_effect=lambda _session, text, *, final: spoken.append((text, final))):
             reply = live_agent.handle_command("wave", epoch=live_agent.command_epoch,
                                               source="phone", frame=b"jpeg frame")
             live_agent.feedback_queue.join()
         self.assertEqual(reply, "TonyPi would wave.")
-        self.assertEqual(spoken, ["I'm checking that now.", "That is Tony Pie.",
-                                  "Tony Pie would wave."])
+        self.assertEqual(spoken, [("Let me check the camera to see which robot you mean.", False),
+                                  ("Tony Pie would wave.", True)])
 
-    def test_glasses_hear_model_progress_between_tool_steps(self):
+    def test_qwen_announces_the_camera_check_before_looking(self):
+        rospug = RoSPugSkill("http://192.0.2.10:8765", dry_run=True)
+        router = module.QwenRouter("http://localhost:8010/v1/chat/completions", "qwen-test")
+        agent = module.VoiceAgent(router, [self.skill, rospug], feedback=False)
+        order = []
+        replies = {
+            "scope": [{"content": '{"scope":"robot_view"}'}],
+            "completion": [
+                {"tool_calls": [{"id": "report", "function": {
+                    "name": "report_robot", "arguments": '{"features":"white","target":"tonypi"}'}}]},
+                {"tool_calls": [{"id": "status", "function": {
+                    "name": "tonypi_call_tool",
+                    "arguments": '{"tool_name":"balance_status","arguments":{}}'}}]},
+                {"content": "TonyPi is balancing."},
+            ],
+        }
+
+        def complete(_payload, _timeout, *, stage="completion"):
+            order.append(stage)
+            return replies[stage].pop(0)
+
+        def photo():
+            order.append("photo")
+            return b"late photo"
+
+        with patch.object(router, "_complete", side_effect=complete), \
+             patch.object(rospug.tools, "read_skill", return_value="RoSPug"), \
+             patch.object(agent, "_speak", side_effect=lambda text, **_: order.append(text)):
+            agent.handle_command("what is the status of this robot", epoch=agent.command_epoch,
+                                 source="phone", frame_wait=photo)
+        self.assertEqual(order, [
+            "scope", "Let me check the camera to see which robot you mean.", "photo",
+            "completion", "completion", "completion", "TonyPi is balancing.",
+        ])
+
+    def follow_up(self, command, *, before="TonyPi status"):
+        seen = []
+
+        def route(text, _skills, *, current_robot=None, history, **_):
+            seen.append(current_robot)
+            if history:
+                return {"answer": "Done."}
+            return {"name": "tonypi_call_tool", "id": "call", "history": [],
+                    "arguments": {"tool_name": "balance_status", "arguments": {}}}
+
+        with patch.object(self.router, "route", side_effect=route), \
+             patch.object(self.agent, "_execute", return_value="ok") as execute:
+            self.agent.handle_command(before, epoch=self.agent.command_epoch)
+            execute.reset_mock()
+            seen.clear()
+            self.agent.handle_command(command, epoch=self.agent.command_epoch)
+        return seen[0], execute.called
+
+    def test_follow_up_continues_with_the_named_robot(self):
+        self.assertEqual(self.follow_up("make it wave"), ("tonypi", True))
+        self.assertEqual(self.router.identified, [])
+
+    def test_conversation_robot_is_forgotten_after_the_conversation(self):
+        self.agent._discuss_robot("tonypi")
+        with patch.object(self.agent, "_speak"):
+            self.agent.end_conversation()
+        self.assertIsNone(self.agent._current_robot())
+        self.agent._discuss_robot("tonypi")
+        self.agent.conversation_until = time.monotonic() - 1
+        self.agent.command_from_transcript("Hey glasses, wave")
+        self.assertIsNone(self.agent._current_robot())
+        self.agent._discuss_robot("tonypi")
+        self.agent.command_from_transcript("now bow")
+        self.assertEqual(self.agent._current_robot(), "tonypi")
+
+    def test_camera_identification_outranks_the_conversation_robot(self):
+        result, _ = self.agent._apply_decision(
+            {"name": "tonypi_call_tool", "arguments": {"tool_name": "balance_status", "arguments": {}}},
+            None, "status of this robot", threading.Event(), from_glasses=False,
+            identified_target={"name": "rospug"}, current_robot="tonypi")
+        self.assertIn("Which robot", str(result))
+
+    def test_named_robot_never_checks_the_camera(self):
+        with patch.object(self.agent, "_speak") as speak:
+            self.agent.handle_command("TonyPi status", epoch=self.agent.command_epoch,
+                                      source="phone",
+                                      frame_wait=lambda: self.fail("photo requested"))
+        self.assertEqual(self.router.identified, [])
+        speak.assert_called_once()
+
+    def test_quick_tool_steps_only_speak_the_final_reply(self):
         tools = [
             {"type": "function", "name": name, "description": name,
              "parameters": {"type": "object", "properties": {}}}
@@ -241,12 +398,33 @@ class AgentTests(unittest.TestCase):
         spoken = []
         with patch.object(module, "get_json", return_value={"sessions": ["session-one"]}), \
              patch.object(agent, "_send_feedback",
-                          side_effect=lambda _session, text: spoken.append(text)):
+                          side_effect=lambda _session, text, *, final: spoken.append((text, final))):
             agent.handle_command("check both", epoch=agent.command_epoch, source="phone")
             agent.feedback_queue.join()
-        self.assertEqual(spoken, ["I'm checking that now.",
-                                  "The timer has five minutes left. I'll check the setting.",
-                                  "Five minutes remain, and the setting is on."])
+        self.assertEqual(spoken, [
+            ("Five minutes remain, and the setting is on.", True),
+        ])
+
+    def test_slow_tool_speaks_one_short_update_before_the_reply(self):
+        tool = {"type": "function", "name": "read_timer", "description": "Read",
+                "parameters": {"type": "object", "properties": {}}}
+
+        def slow(*_args, **_kwargs):
+            time.sleep(0.6)
+            return "Five minutes remain."
+
+        skill = SimpleNamespace(identifier="clock", tool_schemas=[tool], execute=slow)
+        route = Mock(side_effect=[{"name": "read_timer", "id": "one", "arguments": {}},
+                                  {"answer": "Five minutes remain."}])
+        agent = module.VoiceAgent(SimpleNamespace(route=route), skill, feedback=True)
+        spoken = []
+        with patch("progress.QUIET_SECONDS", 0.2), \
+             patch.object(module, "get_json", return_value={"sessions": ["session-one"]}), \
+             patch.object(agent, "_send_feedback",
+                          side_effect=lambda _session, text, *, final: spoken.append((text, final))):
+            agent.handle_command("check", epoch=agent.command_epoch, source="phone")
+            agent.feedback_queue.join()
+        self.assertEqual(spoken, [("Still working on it.", False), ("Five minutes remain.", True)])
 
     def test_spoken_reply_keeps_details_within_word_limit(self):
         message = ("RoSPug is reachable and online at IP `192.168.1.5:8765`. "
@@ -386,7 +564,7 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(self.agent.handle_transcript("Hey Glasses, stop"), "Stop requested.")
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive())
-            self.assertEqual(responses, ["Workflow stopped."])
+            self.assertEqual(responses, ["Stopped."])
             self.assertIsNone(self.agent.handle_command("move backward", epoch=epoch))
         actions = [call.args[0] for call in sent.call_args_list]
         self.assertEqual(actions, ["balanced_move", "stop_balanced_move"])
@@ -406,6 +584,12 @@ class AgentTests(unittest.TestCase):
 
 
 class GeminiTests(unittest.TestCase):
+    def setUp(self):
+        # These tests script each model response; the closing check has its own tests.
+        closing = patch.object(module.VoiceAgent, "wants_to_end", return_value=False)
+        closing.start()
+        self.addCleanup(closing.stop)
+
     def test_named_robot_ignores_attached_glasses_frame(self):
         skill = TonyPiSkill("192.168.1.9", dry_run=True)
         response = {"steps": [{"type": "model_output", "content": [
@@ -533,8 +717,8 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(result["arguments"]["arguments"]["name"], "wave")
         content = payload["input"][0]["content"]
         self.assertEqual(content[0]["text"], "wave")
-        self.assertEqual(content[1]["text"], "Current glasses frame to identify:")
-        self.assertEqual(content[2]["type"], "image")
+        self.assertEqual(content[1]["type"], "image")
+        self.assertIn("identify_device", {tool["name"] for tool in payload["tools"]})
         self.assertIn("tonypi_call_tool", {tool["name"] for tool in payload["tools"]})
         self.assertEqual(payload["generation_config"]["thinking_level"], "high")
 

@@ -3,6 +3,7 @@ import json
 import base64
 import time
 import unittest
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
@@ -15,7 +16,11 @@ class PhoneTranscriptTests(unittest.TestCase):
     def make_agent(self):
         agent = SimpleNamespace(skills=[], speech_mode="agent", command_epoch=0,
                                 wake_until=0, wake_prefix_until=0,
-                                handle_command=Mock(), request_stop=Mock())
+                                conversation_until=0, wake_only_pending=False,
+                                handle_command=Mock(), request_stop=Mock(),
+                                start_conversation=Mock(), end_conversation=Mock(),
+                                wants_to_end=Mock(return_value=False),
+                                _refresh_session=Mock())
         agent.command_from_transcript = lambda text: VoiceAgent.command_from_transcript(agent, text)
         return agent
 
@@ -48,6 +53,75 @@ class PhoneTranscriptTests(unittest.TestCase):
             while not agent.handle_command.called and time.monotonic() < deadline:
                 time.sleep(0.01)
         agent.handle_command.assert_called_once_with("hi", epoch=0, source="phone", frame=image)
+
+    @patch("text_input.record_event")
+    def test_wake_only_prompts_and_follow_up_uses_its_own_photo(self, event):
+        agent = self.make_agent()
+        image = b"\xff\xd8follow-up\xff\xd9"
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "Hey glasses", "wake")["status"],
+                             "conversation_open")
+            agent.start_conversation.assert_called_once()
+            self.assertEqual(self.post(port, "What is this robot?", "follow", image)["status"],
+                             "accepted")
+            deadline = time.monotonic() + 1
+            while not agent.handle_command.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        agent.handle_command.assert_called_once_with(
+            "What is this robot?", epoch=0, source="phone", frame=image)
+
+    @patch("text_input.record_event")
+    def test_follow_up_expires_without_a_new_wake(self, event):
+        agent = self.make_agent()
+        with serve_text_commands(agent, port=0) as port:
+            self.post(port, "Hey glasses", "wake")
+            agent.conversation_until = time.monotonic() - 1
+            agent.wake_until = 0
+            self.assertEqual(self.post(port, "Move forward", "late")["status"],
+                             "waiting_for_wake")
+        agent.handle_command.assert_not_called()
+
+    @patch("text_input.record_event")
+    def test_thanks_closes_only_the_voice_conversation(self, event):
+        agent = self.make_agent()
+        def close():
+            agent.conversation_until = 0
+            agent.wake_until = 0
+        agent.end_conversation.side_effect = close
+        agent.wants_to_end.side_effect = lambda text: text == "Thank you!"
+        with serve_text_commands(agent, port=0) as port:
+            self.assertEqual(self.post(port, "Hey glasses", "wake")["status"],
+                             "conversation_open")
+            self.assertEqual(self.post(port, "Thank you!", "thanks")["status"],
+                             "conversation_closed")
+            self.assertEqual(self.post(port, "Reachy status", "ignored")["status"],
+                             "waiting_for_wake")
+            self.assertEqual(self.post(port, "Hey glasses, Reachy status", "again")["status"],
+                             "accepted")
+        agent.end_conversation.assert_called_once()
+
+    @patch("text_input.record_event")
+    def test_stop_never_waits_for_the_closing_check(self, event):
+        agent = self.make_agent()
+        checking, release = Event(), Event()
+
+        def slow_check(_text):
+            checking.set()
+            release.wait(3)
+            return False
+
+        agent.wants_to_end.side_effect = slow_check
+        with serve_text_commands(agent, port=0) as port:
+            self.post(port, "Hey glasses", "wake")
+            sender = Thread(target=self.post, args=(port, "wave", "slow"))
+            sender.start()
+            self.assertTrue(checking.wait(2))
+            started = time.monotonic()
+            self.post(port, "Hey glasses stop", "stop")
+            self.assertLess(time.monotonic() - started, 1)
+            release.set()
+            sender.join()
+        agent.request_stop.assert_called_once()
 
     @patch("text_input.record_event")
     def test_late_photo_reaches_visual_request(self, event):

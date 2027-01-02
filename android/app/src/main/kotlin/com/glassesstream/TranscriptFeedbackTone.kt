@@ -16,14 +16,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.math.pow
 
 /** A quiet two-note acknowledgement played through the connected glasses output. */
 class TranscriptFeedbackTone(context: Context, private val scope: CoroutineScope) {
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val cueFile = File(context.cacheDir, "transcript-delivered-cue.wav")
+    private val waitingFile = File(context.cacheDir, "conversation-waiting-cue.wav")
     private var lastPlayedAt = 0L
 
-    fun play() {
+    fun play() = playCue(cueFile, ::writeCue)
+
+    fun playWaiting() = playCue(waitingFile, ::writeWaitingCue)
+
+    private fun playCue(file: File, write: (File) -> Unit) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastPlayedAt < 500) return
         lastPlayedAt = now
@@ -40,15 +46,15 @@ class TranscriptFeedbackTone(context: Context, private val scope: CoroutineScope
         }
         scope.launch(Dispatchers.IO) {
             try {
-                if (!cueFile.exists()) writeCue(cueFile)
-                withContext(Dispatchers.Main) { playFile(output) }
+                if (!file.exists()) write(file)
+                withContext(Dispatchers.Main) { playFile(output, file) }
             } catch (error: Exception) {
                 Log.w("TranscriptFeedbackTone", "Could not prepare glasses cue", error)
             }
         }
     }
 
-    private fun playFile(output: AudioDeviceInfo) {
+    private fun playFile(output: AudioDeviceInfo, file: File) {
         val player = MediaPlayer()
         try {
             player.setAudioAttributes(AudioAttributes.Builder()
@@ -59,7 +65,7 @@ class TranscriptFeedbackTone(context: Context, private val scope: CoroutineScope
                 })
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build())
-            player.setDataSource(cueFile.absolutePath)
+            player.setDataSource(file.absolutePath)
             if (!player.setPreferredDevice(output)) {
                 Log.i("TranscriptFeedbackTone", "Using Android media route for output=${output.type}")
             }
@@ -97,6 +103,22 @@ class TranscriptFeedbackTone(context: Context, private val scope: CoroutineScope
                     sin(2.0 * PI * frequency * sample / sampleRate)).toInt().toShort()
             }
         }
+        writeWav(file, samples, sampleRate)
+    }
+
+    private fun writeWaitingCue(file: File) {
+        val sampleRate = 44_100
+        val samples = ShortArray(sampleRate * 220 / 1_000)
+        for (sample in samples.indices) {
+            val progress = sample.toDouble() / samples.size
+            val envelope = sin(PI * progress).pow(2)
+            samples[sample] = (2_500 * envelope *
+                sin(2.0 * PI * 560 * sample / sampleRate)).toInt().toShort()
+        }
+        writeWav(file, samples, sampleRate)
+    }
+
+    private fun writeWav(file: File, samples: ShortArray, sampleRate: Int) {
         val dataBytes = samples.size * Short.SIZE_BYTES
         val wav = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
         wav.put("RIFF".toByteArray(Charsets.US_ASCII))

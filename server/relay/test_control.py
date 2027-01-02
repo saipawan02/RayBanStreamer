@@ -43,6 +43,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         message = self.socket.messages[0]
         self.assertEqual(message["type"], "speak")
         self.assertEqual(message["text"], "Hello glasses")
+        self.assertTrue(message["final"])
         self.connection.pending[message["id"]].set_result("played")
         self.assertEqual((await request)["status"], "played")
         self.assertFalse(self.connection.pending)

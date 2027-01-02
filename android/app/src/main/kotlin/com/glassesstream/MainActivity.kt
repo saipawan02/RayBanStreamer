@@ -45,6 +45,8 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
@@ -84,6 +86,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speechManager: SpeechManager
     private lateinit var transcriptUplink: com.glassesstream.uplink.TranscriptUplink
     private lateinit var transcriptCue: TranscriptFeedbackTone
+    private val conversationGate = com.glassesstream.uplink.ConversationGate()
+    private var waitingCueJob: Job? = null
     private val transcriptPreferences by lazy { getSharedPreferences("voice_transport", MODE_PRIVATE) }
     private var backendSpeechOnPhone = false
     private var transcriptMode = true
@@ -116,6 +120,8 @@ class MainActivity : AppCompatActivity() {
     private val backendFirstAudioLogged = mutableSetOf<String>()
     private val backendFirstWordLogged = mutableSetOf<String>()
     private val backendPhoneRequests = mutableSetOf<String>()
+    private val backendProgressRequests = mutableSetOf<String>()
+    private var backendSpokenText = ""
     private val backendScoRequests = mutableSetOf<String>()
     private val backendWaitingForSco = mutableMapOf<String, Runnable>()
     private var backendScoConnected = false
@@ -274,8 +280,16 @@ class MainActivity : AppCompatActivity() {
         cameraManager.onControlStatus = { status ->
             runOnUiThread { backendSpeechStatus.text = status }
         }
-        cameraManager.onSpeakRequest = { id, text ->
-            runOnUiThread {
+        lateinit var speakReply: (String, String, Boolean, Int) -> Unit
+        speakReply = { id, text, final, waits ->
+            if (conversationGate.isUserSpeaking() && waits < 24) {
+                // Let the wearer finish; the laptop allows 45 seconds for playback to be confirmed.
+                backendHandler.postDelayed({ speakReply(id, text, final, waits + 1) }, 250)
+            } else run speak@{
+                backendSpokenText = text
+                if (!final) backendProgressRequests.add(id)
+                conversationGate.onReplyStarted()
+                updateWaitingCue()
                 backendReplyReceivedAt[id] = SystemClock.elapsedRealtime()
                 Log.i("BackendSpeech", "Reply received id=$id length=${text.length}")
                 if (::agentReplyText.isInitialized) agentReplyText.text = text
@@ -308,7 +322,7 @@ class MainActivity : AppCompatActivity() {
                                 restoreBackendAudioRoute()
                             }
                             finishBackendSpeech(id, false)
-                            return@runOnUiThread
+                            return@speak
                         }
                     }
                     if (playOnPhone) {
@@ -324,6 +338,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+        cameraManager.onSpeakRequest = { id, text, final ->
+            runOnUiThread { speakReply(id, text, final, 0) }
         }
         val handleVoiceCommand: (VoiceCommand) -> Unit = { command ->
             val feedback = when (command) {
@@ -375,8 +392,20 @@ class MainActivity : AppCompatActivity() {
         transcriptCue = TranscriptFeedbackTone(this, lifecycleScope)
         transcriptUplink = com.glassesstream.uplink.TranscriptUplink(
             lifecycleScope,
-            onStatus = { transcriptStatus.text = it },
+            onStatus = {
+                transcriptStatus.text = it
+                if (it.startsWith("Transcript upload failed") ||
+                    it.startsWith("Old transcript discarded")) {
+                    conversationGate.close()
+                    updateWaitingCue()
+                }
+            },
             onDelivered = { transcriptCue.play() },
+            onConversationClosed = {
+                conversationGate.close()
+                updateWaitingCue()
+                backendSpeechStatus.text = "Conversation ended. Say Hey Glasses to begin again."
+            },
         ).also { it.enabled = true }
         speechManager = SpeechManager(
             lifecycleScope,
@@ -385,16 +414,28 @@ class MainActivity : AppCompatActivity() {
                 if (transcript.isNotBlank()) {
                     android.util.Log.i("GlassesTranscript", "source=dat final=$isFinal text=$transcript")
                     transcriptionText.text = if (isFinal) "Heard: $transcript" else "Hearing: $transcript"
-                    val activated = com.glassesstream.uplink.TranscriptGate.activatedText(transcript)
+                    if (backendReplyReceivedAt.isNotEmpty() && conversationGate.shouldInterrupt(
+                            transcript, backendSpokenText, backendSpeechOnPhone)) {
+                        interruptBackendSpeech()
+                    }
+                    val activated = if (isFinal) conversationGate.acceptFinal(transcript) else {
+                        conversationGate.onPartial(transcript)
+                        null
+                    }
+                    updateWaitingCue()
                     // Transcript mode keeps DAT as the command source even during media upload.
                     // Audio mode leaves command transcription to the laptop.
                     if (isFinal && activated != null && cameraManager.isVoiceUploading &&
                         !transcriptMode) {
+                        conversationGate.close()
                     } else if (isFinal && activated != null &&
                         !localStreamCommand(commandClassifier.classify(transcript))) {
                         lifecycleScope.launch {
                             val host = settingsManager.settingsFlow.first().serverHost
-                            val id = transcriptUplink.send(host, transcript) ?: return@launch
+                            val id = transcriptUplink.sendActivated(host, activated) ?: run {
+                                conversationGate.close()
+                                return@launch
+                            }
                             val frame = withTimeoutOrNull(4_000) { captureWakeFrame() }
                             Log.i("WakePhoto", "Wake frame bytes=${frame?.size ?: 0}")
                             if (frame != null) transcriptUplink.sendFrame(host, id, frame)
@@ -430,7 +471,7 @@ class MainActivity : AppCompatActivity() {
 
         home.addView(createCard("Ready when you are") {
             addView(TextView(context).apply {
-                text = "Say Hey Glasses, then ask your question. A photo goes with each request."
+                text = "Say Hey Glasses to begin. Follow up without repeating it. A photo goes with each request."
                 textSize = 14f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             })
@@ -741,6 +782,7 @@ class MainActivity : AppCompatActivity() {
         backendEnhancers.clear()
         backendDirectSpeech.clear()
         backendReplyReceivedAt.clear()
+        backendProgressRequests.clear()
         backendFirstAudioLogged.clear()
         backendFirstWordLogged.clear()
         if (backendPreviousAudioMode != null) {
@@ -892,6 +934,19 @@ class MainActivity : AppCompatActivity() {
         Log.i("BackendSpeech", "$milestone id=$id elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
     }
 
+    /** Stop talking at once because the wearer started speaking. */
+    private fun interruptBackendSpeech() {
+        Log.i("BackendSpeech", "Interrupted by the wearer")
+        val active = backendReplyReceivedAt.keys.toList()
+        val inProgress = active.any { it in backendProgressRequests }
+        // Clear each request before stopping, so late TTS callbacks are ignored. The laptop is told
+        // "played" because the wearer has dealt with the message and the conversation continues.
+        active.forEach { finishBackendSpeech(it, true) }
+        feedbackSpeech?.stop()
+        if (!inProgress) conversationGate.onInterrupted()
+        backendSpeechStatus.text = "Listening to you"
+    }
+
     private fun finishBackendSpeech(id: String, played: Boolean) {
         if (id !in backendReplyReceivedAt) return
         logBackendSpeechElapsed(id, if (played) "Playback finished" else "Playback failed")
@@ -919,6 +974,12 @@ class MainActivity : AppCompatActivity() {
         }
         backendSpeechStatus.text = if (played) "Backend message played" else "Backend speech failed"
         cameraManager.reportSpeakResult(id, if (played) "played" else "failed")
+        if (backendProgressRequests.remove(id)) {
+            conversationGate.onProgressFinished()
+        } else {
+            conversationGate.onReplyFinished()
+        }
+        updateWaitingCue()
     }
 
     private fun restoreBackendAudioRoute() {
@@ -955,8 +1016,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopListening() {
         listenRequested = false
+        conversationGate.close()
+        updateWaitingCue()
         updateListeningButton()
         speechManager.stop()
+    }
+
+    private fun updateWaitingCue() {
+        waitingCueJob?.cancel()
+        waitingCueJob = null
+        if (!conversationGate.isWaiting()) return
+        waitingCueJob = lifecycleScope.launch {
+            delay(1_300)
+            while (conversationGate.isWaiting()) {
+                transcriptCue.playWaiting()
+                delay(2_000)
+            }
+            if (!conversationGate.isActive()) {
+                conversationGate.close()
+                backendSpeechStatus.text = "Conversation ended. Say Hey Glasses to begin again."
+            }
+        }
     }
 
     private fun updateListeningButton() {

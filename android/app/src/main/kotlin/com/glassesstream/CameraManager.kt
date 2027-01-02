@@ -192,7 +192,7 @@ class CameraManager(
     }
     var onVoiceCommand: ((VoiceCommand) -> Unit)? = null
     var onStreamingTranscription: ((String, Boolean) -> Unit)? = null
-    var onSpeakRequest: ((String, String) -> Unit)? = null
+    var onSpeakRequest: ((String, String, Boolean) -> Unit)? = null
     var onControlStatus: ((String) -> Unit)? = null
 
     fun reportSpeakResult(id: String, status: String) {
@@ -208,7 +208,7 @@ class CameraManager(
         }
         controlUplink = ControlUplink(
             settings.serverHost, settings.wsToken, sessionId, coroutineScope,
-            onSpeak = { id, text -> onSpeakRequest?.invoke(id, text) },
+            onSpeak = { id, text, final -> onSpeakRequest?.invoke(id, text, final) },
             onStatus = { status -> onControlStatus?.invoke(status) },
         ).also { it.start() }
     }

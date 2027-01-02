@@ -21,6 +21,7 @@ class TranscriptUplink(
     private val scope: CoroutineScope,
     private val onStatus: (String) -> Unit,
     private val onDelivered: () -> Unit = {},
+    private val onConversationClosed: () -> Unit = {},
 ) {
     private data class Pending(val host: String, val text: String, val jpeg: ByteArray?, val id: String,
                                val generation: Int, val capturedAt: Long)
@@ -54,19 +55,25 @@ class TranscriptUplink(
                             .post(body.toRequestBody("application/json".toMediaType())).build()
                         client.newCall(request).execute().use { response ->
                             Log.i("TranscriptUplink", "Transcript id=${item.id} HTTP ${response.code}")
-                            response.isSuccessful to (if (response.isSuccessful) {
+                            val closed = response.isSuccessful && runCatching {
+                                // The laptop may also have timed out before this transcript arrived.
+                                JSONObject(response.body?.string() ?: "{}").optString("status") in
+                                    setOf("conversation_closed", "waiting_for_wake")
+                            }.getOrDefault(false)
+                            Triple(response.isSuccessful, if (response.isSuccessful) {
                                 "Transcript delivered to laptop"
                             } else {
                                 "Transcript upload failed (HTTP ${response.code})"
-                            })
+                            }, closed)
                         }
                     } catch (error: Exception) {
                         Log.w("TranscriptUplink", "Transcript id=${item.id} upload failed", error)
-                        false to "Transcript upload failed: laptop unavailable"
+                        Triple(false, "Transcript upload failed: laptop unavailable", false)
                     }
                 }
                 onStatus(delivered.second)
                 if (delivered.first && enabled && item.generation == generation) {
+                    if (delivered.third) onConversationClosed()
                     onDelivered()
                 }
             }
@@ -80,11 +87,16 @@ class TranscriptUplink(
             onStatus("Waiting for Hey Glasses; transcript stays on phone")
             return null
         }
+        return sendActivated(host, activated, jpeg)
+    }
+
+    fun sendActivated(host: String, text: String, jpeg: ByteArray? = null): String? {
+        if (!enabled || text.isBlank()) return null
         val id = UUID.randomUUID().toString()
         if (host.isBlank()) {
             onStatus("Configure the server host before uploading transcripts")
             return null
-        } else if (pending.trySend(Pending(host, activated, jpeg, id,
+        } else if (pending.trySend(Pending(host, text, jpeg, id,
                        generation, clocks.elapsedRealtimeNanos())).isFailure) {
             Log.w("TranscriptUplink", "Transcript upload queue full")
             onStatus("Transcript upload queue full")

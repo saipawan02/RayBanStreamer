@@ -4,6 +4,7 @@ import io
 import json
 import unittest
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent import VoiceAgent, visual_skill
@@ -26,16 +27,15 @@ class RoSPugSkillTest(unittest.TestCase):
 
     def test_visual_identification_retains_target_without_status_probe(self):
         tonypi = TonyPiSkill("192.0.2.9", dry_run=True)
-        agent = VoiceAgent(object(), [tonypi, self.skill], feedback=False)
+        agent = VoiceAgent(SimpleNamespace(identify=lambda *_: "rospug"),
+                           [tonypi, self.skill], feedback=False)
         identified = {"name": None}
         with patch.object(self.skill.tools, "status", return_value="RoSPug is online") as status:
             answer, frame = agent._apply_decision(
-                {"name": "identify_device", "arguments": {
-                    "target": "rospug", "answer": "That is RoSPug."
-                }}, b"jpeg frame", "what robot is this", Event(), from_glasses=False,
+                {"name": "identify_device", "arguments": {}}, b"jpeg frame", "what robot is this", Event(), from_glasses=False,
                 identified_target=identified,
             )
-        self.assertEqual((answer, frame), ("That is RoSPug.", None))
+        self.assertEqual((answer, frame), ("This robot is rospug.", None))
         self.assertEqual(identified["name"], "rospug")
         self.assertFalse(self.skill.connected)
         self.assertIsNone(agent._connected_device())

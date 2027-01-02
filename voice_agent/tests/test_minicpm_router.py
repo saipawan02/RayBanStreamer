@@ -24,7 +24,7 @@ class MiniCPMRouterTests(unittest.TestCase):
         skill.tools.dry_run = False
         ask = AsyncMock(side_effect=[
             '{"identify":true}',
-            '{"tool":"identify_device","arguments":{"target":"tonypi","answer":"White humanoid"}}',
+            '{"target":"tonypi"}',
             '{"tool":"tonypi_call_tool","arguments":{"tool_name":"do_action","arguments":{"name":"wave","wait":true}}}',
             '{"answer":"TonyPi waved."}', '{"kind":"confirmed"}',
         ])
@@ -46,11 +46,9 @@ class MiniCPMRouterTests(unittest.TestCase):
     def test_unclear_target_asks_without_dispatch(self):
         skill = TonyPiSkill("192.0.2.1", dry_run=True)
         router = MiniCPMRouter("http://localhost:8006")
-        with patch.object(router, "_ask", new=AsyncMock(side_effect=[
-            '{"identify":true}', '{"clarify":true}',
-        ])):
-            result = router.route("wave", [skill], connected="tonypi", frame=b"jpeg")
-        self.assertIn("Which robot", result["answer"])
+        for reply in ('{"target":"unclear"}', '{"target":"other"}', "no idea"):
+            with patch.object(router, "_ask", new=AsyncMock(return_value=reply)):
+                self.assertIsNone(router.identify(b"jpeg", [skill]))
 
     def test_unverified_wave_never_completes_or_executes_a_fallback(self):
         skill = TonyPiSkill("192.0.2.1", dry_run=True)

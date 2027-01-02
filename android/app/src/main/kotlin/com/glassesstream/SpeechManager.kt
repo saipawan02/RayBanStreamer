@@ -156,7 +156,7 @@ class SpeechManager(
                         when (state) {
                             SpeechState.STARTED -> {
                                 hasStarted = true
-                                onStatus("Listening on glasses. Say Hey Glasses, then a command.")
+                                onStatus("Listening on glasses. Say Hey Glasses to begin.")
                             }
                             SpeechState.STOPPED -> {
                                 if (hasStarted && session.state.value == DeviceSessionState.STARTED && isActive) {
@@ -193,7 +193,7 @@ class SpeechManager(
                     speech.start()
                         .onSuccess {
                             started = true
-                            onStatus("Listening on glasses. Say Hey Glasses, then a command.")
+                            onStatus("Listening on glasses. Say Hey Glasses to begin.")
                             // DAT 1.1 can complete recognition after a minute while
                             // still reporting STARTED. Renew only speech, not the camera.
                             delay(50_000)

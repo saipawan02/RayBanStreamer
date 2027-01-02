@@ -6,6 +6,9 @@ from types import SimpleNamespace
 from urllib.request import urlopen
 
 from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
+from skills.reachy_mini.skill import ReachyMiniSkill
+from skills.rospug.skill import RoSPugSkill
+from skills.tonypi.skill import TonyPiSkill
 from text_input import serve_text_commands
 
 
@@ -38,6 +41,19 @@ class SkillCatalogTests(unittest.TestCase):
         self.assertEqual(named_visual_targets("What can TonyPi do?", robots), ("tonypi",))
         self.assertEqual(named_visual_targets("Ask Tony Pie to wave", robots), ("tonypi",))
         self.assertEqual(named_visual_targets("Look at this robot", robots), ())
+
+    def test_observed_speech_variants_name_the_robot(self):
+        robots = [RoSPugSkill, ReachyMiniSkill, TonyPiSkill]
+        for request, target in (
+            ("What is the status of rossburg?", "rospug"),
+            ("Make rosper go to printer corner", "rospug"),
+            ("Tell me about rospag", "rospug"),
+            ("Put richie to sleep", "reachy-mini"),
+            ("Status of richimini", "reachy-mini"),
+            ("Can Tony Pie wave?", "tonypi"),
+        ):
+            with self.subTest(request):
+                self.assertEqual(named_visual_targets(request, robots), (target,))
 
     def test_service_inventory_and_duplicate_bind(self):
         agent = SimpleNamespace(skills=[SimpleNamespace(

@@ -20,7 +20,7 @@ class TraceEventsTests(unittest.TestCase):
         router = Mock()
         router.route.side_effect = [
             {"name": "read_timer", "id": "call-1", "arguments": {"unit": "minutes"},
-             "history": []},
+             "history": [], "progress": "Checking the timer."},
             {"answer": "There are five minutes left."},
         ]
         agent = VoiceAgent(router, [skill], feedback=False)
@@ -37,7 +37,7 @@ class TraceEventsTests(unittest.TestCase):
         self.assertEqual(call["arguments"], {"unit": "minutes"})
         self.assertEqual(finished["result"], "Five minutes remain.")
         self.assertEqual(response["text"], reply)
-        self.assertEqual(progress["text"], "I'm checking that now.")
+        self.assertEqual(progress["text"], "Checking the timer.")
         self.assertEqual({started["run_id"], call["run_id"], finished["run_id"],
                           response["run_id"]}, {started["run_id"]})
 

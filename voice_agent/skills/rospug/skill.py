@@ -40,7 +40,9 @@ TOOL_SCHEMAS = [
 
 class RoSPugSkill:
     identifier = "rospug"
-    target_aliases = ("rospug", "ros pug")
+    target_aliases = (
+        "rospug", "ros pug", "ross pug", "rossburg", "rospag", "rosper",
+    )
     visual_description = (
         "Reference image: a compact gray and silver quadruped with a low, horizontal "
         "body, four thin articulated legs, a forward camera, and a rectangular "

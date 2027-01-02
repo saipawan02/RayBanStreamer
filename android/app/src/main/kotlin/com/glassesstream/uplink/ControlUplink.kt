@@ -20,7 +20,7 @@ class ControlUplink(
     private val token: String,
     private val sessionId: String,
     private val scope: CoroutineScope,
-    private val onSpeak: (String, String) -> Unit,
+    private val onSpeak: (String, String, Boolean) -> Unit,
     private val onStatus: (String) -> Unit,
 ) {
     private val client = OkHttpClient.Builder()
@@ -75,7 +75,7 @@ class ControlUplink(
                     val id = message.optString("id")
                     val spokenText = message.optString("text").trim()
                     if (id.isBlank() || spokenText.isBlank() || spokenText.length > 300) return
-                    if (running) onSpeak(id, spokenText)
+                    if (running) onSpeak(id, spokenText, message.optBoolean("final", true))
                 } catch (error: Exception) {
                     Log.w("ControlUplink", "Invalid backend control message", error)
                 }

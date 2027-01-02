@@ -25,7 +25,7 @@ cancels the run, discards older queued commands, and requests a robot stop.
 
 Whisper recognizes freely worded requests. The acoustic wake phrase still applies.
 
-With the camera and voice stream active, point at TonyPi and say **"Hey Glasses, what is this?"** The agent takes a recent frame, asks Gemini to identify the robot and answer, then connects TonyPi. A first **"Hey Glasses, wave"** also identifies and connects before acting. Later commands use the retained connection without another image request. If the image is unclear, the agent says it is unsure and sends no action. A background reader holds only the newest camera frame in memory; an old frame or a frame from another session is rejected.
+Name a robot (**"Hey Glasses, what is the status of Reachy?"**) and the agent uses that robot directly, without looking at the camera. Leave it unnamed (**"Hey Glasses, what is the status of this robot?"**) and the agent says "Let me check the camera to see which robot you mean", runs `identify_device` on the current glasses frame, then finishes the request with that robot's tools. If the image is unclear, it asks which robot you mean and sends no action. Follow-ups such as **"make it wave"** stay with the robot from the current conversation; saying "this robot" checks the camera again. A background reader holds only the newest camera frame in memory; an old frame or a frame from another session is rejected.
 
 ## Setup
 

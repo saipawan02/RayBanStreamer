@@ -6,9 +6,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from agent import (GeminiError, GeminiRouter, TransientGeminiError,
-                   previous_turn_steps, visual_skill)
-from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
-from vision_references import reference_parts
+                   glasses_tools, previous_turn_steps)
+from prompt import SYSTEM_PROMPT, conversation_robot_line, named_visual_targets, skill_catalog
 
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 
@@ -40,27 +39,20 @@ class ClaudeRouter(GeminiRouter):
     def route(self, command: str, skills, *, connected: str | None, frame: bytes | None,
               history: list[dict] | None = None, timeout: float = 30,
               recent_view: str | None = None, glasses_available: bool = True,
-              recent_turns: tuple[tuple[str, str], ...] = ()) -> dict | None:
+              recent_turns: tuple[tuple[str, str], ...] = (),
+              current_robot: str | None = None) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in skills if visual_skill(skill)]
-        if visual and (glasses_available or frame is not None):
-            tools.append({"type": "function", "name": "identify_device",
-                          "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                                         "Use unclear if no single robot can be identified.",
-                          "parameters": {"type": "object", "properties": {
-                              "target": {"type": "string", "enum": [*visual, "unclear"]},
-                              "answer": {"type": "string"}}, "required": ["target", "answer"]}})
-            if glasses_available:
-                tools.append({"type": "function", "name": "request_camera_view",
-                              "description": "Read a fresh frame from the user's glasses camera.",
-                              "parameters": {"type": "object", "properties": {}}})
+        named_targets = named_visual_targets(command, skills)
+        tools += glasses_tools(command, skills, history,
+                               glasses_available=glasses_available, frame=frame)
         streams = ", ".join(resource["name"] for skill in skills
                             for resource in getattr(skill, "stream_resources", ())
                             if resource.get("name"))
         prompt = (f"{SYSTEM_PROMPT}\n\nConnected visual device: {connected or 'none'} "
                   "(connection state is not target selection).\n"
-                  f"Robots named in this request: {', '.join(named_visual_targets(command, skills)) or 'none'}. "
+                  f"Robots named in this request: {', '.join(named_targets) or 'none'}. "
                   "Use a named robot's tools for its robot requests.\n"
+                  f"{conversation_robot_line(current_robot)}"
                   f"Most recent camera viewpoint: {recent_view or 'none'}. "
                   "This identifies the source of the previous view, not a current image.\n"
                   f"Glasses camera available: {glasses_available}.\n"
@@ -68,15 +60,15 @@ class ClaudeRouter(GeminiRouter):
                   f"Registered skills:\n{skill_catalog(skills)}")
         if not history:
             content = [{"type": "text", "text": command}]
-            if frame is not None:
-                if visual and not named_visual_targets(command, skills):
-                    content.append({"type": "text", "text": "Current glasses frame to identify:"})
+            if frame is not None and not named_targets:
                 content.append({"type": "image", "data": base64.b64encode(frame).decode(),
                                 "mime_type": "image/jpeg"})
-                if visual and not named_visual_targets(command, skills):
-                    content.extend(reference_parts(skills))
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
+        return self._generate(prompt, history, tools, timeout)
+
+    def _generate(self, prompt: str, history: list[dict], tools: list[dict],
+                  timeout: float, *, require_tool: bool = False) -> dict | None:
         messages: list[dict] = []
         for item in history:
             kind = item.get("type")

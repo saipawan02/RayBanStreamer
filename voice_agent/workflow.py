@@ -13,6 +13,9 @@ from langgraph.runtime import Runtime
 from langsmith import tracing_context
 
 
+IDENTIFYING_ROBOT = "Let me check the camera to see which robot you mean."
+
+
 class ToolFailure(str):
     """Spoken tool failure that must stop the workflow."""
 
@@ -169,18 +172,15 @@ class ExecutionFlow:
         if self.max_steps is not None and len(calls) > self.max_steps - state["steps"]:
             return {"reply": "I reached the action limit. " + state["last_result"], "outcome": "step_limit"}
         candidate = decision.get("progress")
-        user_progress = (candidate.strip() if isinstance(candidate, str)
-                         and len(candidate.split()) <= 24 else "")
-        progress = "I'm checking that now." if not state["history"] else ""
-        if state["history"] and state["history"][-1].get("type") == "function_result":
-            last_result = state["history"][-1]
-            if (last_result.get("name") == "identify_device"
-                    and last_result.get("arguments", {}).get("target") != "unclear"):
-                progress = state["last_result"]
-            else:
-                progress = user_progress or "I'm checking the next step."
+        progress = candidate.strip() if isinstance(candidate, str) else ""
+        # Tell the wearer before the camera check starts, not after it.
+        significant = calls[0]["name"] == "identify_device"
+        if significant:
+            progress = IDENTIFYING_ROBOT
         if progress:
-            ctx["emit"]("workflow_progress", {"run_id": ctx["run_id"], "text": progress})
+            ctx["emit"]("workflow_progress", {
+                "run_id": ctx["run_id"], "text": progress, "significant": significant,
+            })
         return {
             "decision": calls[0],
             "pending": calls[1:],
@@ -215,7 +215,7 @@ class ExecutionFlow:
         if interrupted := self._interrupted({**state, **updates}, ctx):
             return {**updates, **interrupted}
         if isinstance(result, ToolFailure):
-            return {**updates, "reply": str(result), "outcome": "tool_error"}
+            return {**updates, "reply": result, "outcome": "tool_error"}
         content = [{"type": "text", "text": str(result)}]
         if new_frame is not None:
             frames = (("", new_frame),) if isinstance(new_frame, bytes) else new_frame

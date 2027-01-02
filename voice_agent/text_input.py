@@ -48,6 +48,8 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
             try:
                 if time.monotonic() - received_at > 8:
                     record_event("agent_error", {"stage": "phone_transcript", "message": "Expired queued utterance."})
+                    # Too old to act on safely, but never drop it silently.
+                    agent._speak("Sorry, I was still busy. Please say that again.")
                     continue
                 if frame is None and identifier is not None:
                     def wait_frame():
@@ -156,15 +158,16 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                     frame = None
                     if wake:
                         record_event("wake_detected", {"phrase": "hey glasses", "source": "meta_dat"})
-                        encoded = body.get("image_jpeg")
-                        if isinstance(encoded, str):
-                            try:
-                                frame = base64.b64decode(encoded, validate=True)
-                                if len(frame) > 180_000 or not frame.startswith(b"\xff\xd8"):
-                                    raise ValueError("Invalid JPEG")
-                            except (ValueError, base64.binascii.Error):
-                                self.send_json({"error": "Invalid wake photo."}, 400)
-                                return
+                    encoded = body.get("image_jpeg")
+                    if isinstance(encoded, str):
+                        try:
+                            frame = base64.b64decode(encoded, validate=True)
+                            if len(frame) > 180_000 or not frame.startswith(b"\xff\xd8"):
+                                raise ValueError("Invalid JPEG")
+                        except (ValueError, base64.binascii.Error):
+                            self.send_json({"error": "Invalid wake photo."}, 400)
+                            return
+                    if wake:
                         record_event("wake_frame", {"transcript_id": identifier,
                                                     "image_bytes": len(frame) if frame else 0})
                     activated_text = text[wake.start():] if wake else text
@@ -172,21 +175,37 @@ def serve_text_commands(agent: VoiceAgent, port: int = 8093):
                     emergency = normalize(text) in {"stop robot", "cancel workflow"}
                     command = normalize(text) if emergency else agent.command_from_transcript(activated_text)
                     if command is None:
+                        if getattr(agent, "wake_only_pending", False):
+                            agent.start_conversation()
+                            self.send_json({"status": "conversation_open"}, 202)
+                            return
                         self.send_json({"status": "waiting_for_wake"}, 202)
                         return
                     if normalize(command) in STOP_COMMANDS:
                         agent.request_stop(background=True)
-                    else:
-                        try:
-                            if frame is None:
-                                pending_frames[identifier] = (Event(), [])
-                            transcripts.put_nowait((command, agent.command_epoch, time.monotonic(),
-                                                     frame, identifier if frame is None else None))
-                        except queue.Full:
-                            pending_frames.pop(identifier, None)
-                            record_event("agent_error", {"stage": "phone_transcript", "message": "Command queue full."})
-                            self.send_json({"error": "Command queue full."}, 429)
-                            return
+                        self.send_json({"status": "accepted"}, 202)
+                        return
+                    epoch, received_at = agent.command_epoch, time.monotonic()
+                    if frame is None:
+                        # The photo may arrive while the closing check is still running.
+                        pending_frames[identifier] = (Event(), [])
+                # Ask outside the lock so an emergency stop never waits for the model.
+                if agent.wants_to_end(command):
+                    with ingress_lock:
+                        pending_frames.pop(identifier, None)
+                    if agent.command_epoch == epoch:
+                        agent.end_conversation()
+                    self.send_json({"status": "conversation_closed"}, 202)
+                    return
+                try:
+                    transcripts.put_nowait((command, epoch, received_at, frame,
+                                            identifier if frame is None else None))
+                except queue.Full:
+                    with ingress_lock:
+                        pending_frames.pop(identifier, None)
+                    record_event("agent_error", {"stage": "phone_transcript", "message": "Command queue full."})
+                    self.send_json({"error": "Command queue full."}, 429)
+                    return
                 self.send_json({"status": "accepted"}, 202)
                 return
             try:

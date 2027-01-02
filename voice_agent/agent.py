@@ -13,14 +13,20 @@ import threading
 import time
 import unicodedata
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from prompt import SYSTEM_PROMPT, named_visual_targets, skill_catalog
+from plain_language import (MODEL_TROUBLE, STOPPED, explain_failure, is_technical,
+                            plain_answer)
+from progress import ProgressSpeaker
+from prompt import (CLOSING_PROMPT, IDENTIFY_PROMPT, PLAIN_LANGUAGE, SYSTEM_PROMPT, conversation_robot_line,
+                    named_visual_targets, skill_catalog)
 from skills.registry import index_tools
 from vision import capture_frame
 from vision_references import reference_parts
@@ -36,6 +42,12 @@ GLASSES_PREFIX = re.compile(r"^glasses\b[\s,!.?]*", re.IGNORECASE)
 PUNCTUATION = re.compile(r"[^a-z0-9 ]+")
 STOP_COMMANDS = frozenset({"stop", "stop robot", "cancel workflow", "stop workflow"})
 RECENT_VIEW_SECONDS = 180
+CONVERSATION_ROBOT_SECONDS = 180
+CONVERSATION_IDLE_SECONDS = 5
+CLOSING_CHECK_SECONDS = 2.5  # The phone waits at most five seconds for its answer.
+# The phone enforces the idle limit; leave time for a sentence begun just before it.
+PHONE_SPEECH_GRACE_SECONDS = 20
+CONVERSATION_PROCESSING_SECONDS = 180
 
 
 def relay_url() -> str:
@@ -183,6 +195,40 @@ def previous_turn_steps(turns: tuple[tuple[str, str], ...]) -> list[dict]:
     return steps
 
 
+IDENTIFY_TOOL = {
+    "type": "function", "name": "identify_device",
+    "description": "Check the glasses camera to find out which robot the user means. Use it first "
+                   "when a request is about a robot but does not name one.",
+    "parameters": {"type": "object", "properties": {}},
+}
+CAMERA_TOOL = {
+    "type": "function", "name": "request_camera_view",
+    "description": "Read a fresh frame from the user's glasses camera.",
+    "parameters": {"type": "object", "properties": {}},
+}
+IDENTIFIED = "This robot is {}."
+
+
+def identified_robot(history: list[dict] | None, skills) -> str | None:
+    """Return the robot that identify_device already found in this request."""
+    for item in reversed(history or []):
+        if item.get("type") == "function_result" and item.get("name") == "identify_device":
+            text = " ".join(part.get("text", "") for part in item["result"])
+            return next((skill.identifier for skill in skills
+                         if text == IDENTIFIED.format(skill.identifier)), None)
+    return None
+
+
+def glasses_tools(command: str, skills, history: list[dict] | None, *,
+                  glasses_available: bool, frame: bytes | None) -> list[dict]:
+    """Offer camera tools only when the request leaves the robot unnamed."""
+    if (named_visual_targets(command, skills) or not any(visual_skill(skill) for skill in skills)
+            or not (glasses_available or frame is not None)):
+        return []
+    tools = [] if identified_robot(history, skills) else [IDENTIFY_TOOL]
+    return [*tools, CAMERA_TOOL] if glasses_available else tools
+
+
 class GeminiRouter:
     def __init__(self, api_key: str, model: str, thinking_level: str = "high"):
         if not api_key:
@@ -198,27 +244,12 @@ class GeminiRouter:
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
         recent_turns: tuple[tuple[str, str], ...] = (),
+        current_robot: str | None = None,
     ) -> dict | None:
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in skills if visual_skill(skill)]
         named_targets = named_visual_targets(command, skills)
-        if visual and not named_targets and (glasses_available or frame is not None):
-            tools.append({
-                "type": "function",
-                "name": "identify_device",
-                "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                               "Use unclear if no single robot can be identified.",
-                "parameters": {"type": "object", "properties": {
-                    "target": {"type": "string", "enum": [*visual, "unclear"]},
-                    "answer": {"type": "string"},
-                }, "required": ["target", "answer"]},
-            })
-            if glasses_available:
-                tools.append({
-                    "type": "function", "name": "request_camera_view",
-                    "description": "Read a fresh frame from the user's glasses camera.",
-                    "parameters": {"type": "object", "properties": {}},
-                })
+        tools += glasses_tools(command, skills, history,
+                               glasses_available=glasses_available, frame=frame)
         descriptions = skill_catalog(skills)
         streams = ", ".join(
             resource["name"] for skill in skills
@@ -229,6 +260,7 @@ class GeminiRouter:
             f"Connected visual device: {connected or 'none'} (connection state is not target selection).\n"
             f"Robots named in this request: {', '.join(named_targets) or 'none'}. "
             "Use a named robot's tools for its robot requests.\n"
+            f"{conversation_robot_line(current_robot)}"
             f"Most recent camera viewpoint: {recent_view or 'none'}. "
             "This identifies the source of the previous view, not a current image.\n"
             f"Glasses camera available: {glasses_available}.\n"
@@ -236,16 +268,61 @@ class GeminiRouter:
         )
         inputs: list[dict] = [{"type": "text", "text": command}]
         if frame is not None and not named_targets:
-            if visual and not named_targets:
-                inputs.append({"type": "text", "text": "Current glasses frame to identify:"})
             inputs.append({
                 "type": "image", "data": base64.b64encode(frame).decode("ascii"),
                 "mime_type": "image/jpeg",
             })
-            if visual and not named_targets:
-                inputs.extend(reference_parts(skills))
         steps_input = history or [*previous_turn_steps(recent_turns),
                                   {"type": "user_input", "content": inputs}]
+        return self._generate(prompt, steps_input, tools, timeout)
+
+    def _model_image(self, image: bytes | None) -> bytes | None:
+        return image
+
+    @staticmethod
+    def _closing_question(text: str, last_reply: str) -> str:
+        return json.dumps({"assistant_said": last_reply, "wearer_said": text}, ensure_ascii=False)
+
+    def ends_conversation(self, text: str, last_reply: str, timeout: float) -> bool:
+        """Ask the model whether the wearer has finished, given what was just said."""
+        decision = self._generate(CLOSING_PROMPT, [{"type": "user_input", "content": [
+            {"type": "text", "text": self._closing_question(text, last_reply)}]}], [], timeout)
+        return str((decision or {}).get("answer", "")).strip().upper().startswith("END")
+
+    def identify(self, frame: bytes, skills, timeout: float = 30) -> str | None:
+        """Look at one glasses frame and return the visible robot, or None when unclear."""
+        candidates = [skill for skill in skills if visual_skill(skill)]
+        names = [skill.identifier for skill in candidates]
+        appearances = "\n".join(
+            f"{skill.identifier}: "
+            f"{getattr(skill, 'visual_description', getattr(skill, 'description', ''))}"
+            for skill in candidates)
+        tool = {
+            "type": "function", "name": "report_robot",
+            "description": "Report the robot visible in the current glasses frame.",
+            "parameters": {"type": "object", "properties": {
+                "features": {"type": "string", "description": "Visible features, in a few words."},
+                "target": {"type": "string", "enum": [*names, "unclear"]},
+            }, "required": ["features", "target"]},
+        }
+        content = [
+            {"type": "text", "text": "Current glasses frame to identify:"},
+            {"type": "image", "data": base64.b64encode(self._model_image(frame)).decode("ascii"),
+             "mime_type": "image/jpeg"},
+            *reference_parts(candidates),
+        ]
+        decision = self._generate(
+            f"{IDENTIFY_PROMPT}\nRegistered robots:\n{appearances}",
+            [{"type": "user_input", "content": content}], [tool], timeout, require_tool=True,
+        ) or {}
+        arguments = decision.get("arguments")
+        if decision.get("name") != "report_robot" or not isinstance(arguments, dict):
+            return None
+        target = arguments.get("target")
+        return target if target in names else None
+
+    def _generate(self, prompt: str, steps_input: list[dict], tools: list[dict],
+                  timeout: float, *, require_tool: bool = False) -> dict | None:
         payload = {
             "model": self.model, "store": False, "input": steps_input,
             "system_instruction": prompt, "tools": tools,
@@ -408,8 +485,21 @@ class QwenRouter(GeminiRouter):
             raise GeminiError("Qwen returned no choices.")
         return choices[0].get("message") or {}
 
+    def ends_conversation(self, text: str, last_reply: str, timeout: float) -> bool:
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": CLOSING_PROMPT},
+                         {"role": "user", "content": self._closing_question(text, last_reply)}],
+            "stream": False, "max_tokens": 8, "temperature": 0,
+        }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        answer = self._complete(payload, timeout, stage="closing").get("content") or ""
+        return answer.strip().upper().startswith("END")
+
     def _select_scope(self, command: str, skills,
-                      glasses_available: bool, timeout: float) -> tuple[str, str]:
+                      glasses_available: bool, timeout: float,
+                      current_robot: str | None = None) -> tuple[str, str, bool]:
         index = [{
             "name": skill.identifier,
             "description": getattr(skill, "description", getattr(skill, "visual_description", "")),
@@ -424,13 +514,27 @@ class QwenRouter(GeminiRouter):
             'an unnamed robot in the glasses view, including its identity, status, '
             'capabilities, or an action; keep all visual robot candidates available. '
             'Use {"scope":"skill","skill":"name"} when one registered skill is needed. '
+            'When a robot name is spoken with a different spelling, choose its skill and set '
+            '"named_robot":true. Set "named_robot":false when the wearer only says '
+            '"this robot" or otherwise leaves its name unsaid. '
             'For conversation, include a short reply as {"scope":"conversation","answer":"..."}. '
+            "Keep that reply under 30 words. When it mentions robots, use their registry names and "
+            "only abilities the registry lists; never invent a robot or its appearance. "
             "If the user corrects an earlier visual identification, acknowledge their label "
             "as the observed robot; do not dispute it from a generic appearance. "
-            "Choose only a name from the registry. Never perform an action.\n"
+            "Choose only a name from the registry. Never perform an action. "
+            f"{PLAIN_LANGUAGE}\n"
             f"Registry: {json.dumps(index, ensure_ascii=False)}\n"
             f"Glasses camera available: {glasses_available}"
         )
+        if current_robot:
+            prompt += (
+                f"\nThe conversation is currently about {current_robot}. A request that continues "
+                'with it, such as "make it wave" or "now stop", is '
+                f'{{"scope":"skill","skill":"{current_robot}"}}. A request that points at a robot, '
+                'such as "this robot", "that robot" or "which robot is this", is still '
+                '{"scope":"robot_view"}.'
+            )
         scope_payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": prompt},
@@ -441,28 +545,32 @@ class QwenRouter(GeminiRouter):
             scope_payload["reasoning_effort"] = self.reasoning_effort
         message = self._complete(scope_payload, timeout, stage="scope")
         selection = self._json_object(message.get("content") or "")
-        if selection == {"scope": "conversation"}:
-            return "conversation", ""
+        if selection and selection.get("scope") == "conversation" and "answer" not in selection:
+            return "conversation", "", False
         if (selection and selection.get("scope") == "conversation"
                 and isinstance(selection.get("answer"), str)):
-            return "conversation", selection["answer"]
-        if selection == {"scope": "glasses_view"} and glasses_available:
-            return "glasses_view", ""
-        if selection == {"scope": "robot_view"} and (glasses_available or frame is not None):
-            return "robot_view", ""
+            return "conversation", selection["answer"], False
+        if selection and selection.get("scope") == "glasses_view" and glasses_available:
+            return "glasses_view", "", False
+        if selection and selection.get("scope") == "robot_view" and glasses_available:
+            target = selection.get("skill")
+            if (selection.get("named_robot") is True
+                    and target in {skill.identifier for skill in skills}):
+                return target, "", True
+            return "robot_view", "", False
         if (selection and selection.get("scope") == "skill"
                 and selection.get("skill") in {skill.identifier for skill in skills}):
-            return selection["skill"], ""
+            return selection["skill"], "", selection.get("named_robot") is True
         record_event("model_log", {"level": "warning", "stage": "scope",
                                    "message": "Invalid scope selection; using full routing."})
-        return "all", ""
+        return "all", "", False
 
     def route(
         self, command: str, skills, *, connected: str | None, frame: bytes | None,
         history: list[dict] | None = None, timeout: float = 30,
         recent_view: str | None = None, glasses_available: bool = True,
         recent_turns: tuple[tuple[str, str], ...] = (),
-        frame_wait=None,
+        frame_wait=None, current_robot: str | None = None,
     ) -> dict | None:
         all_skills = skills
         named_targets = named_visual_targets(command, all_skills)
@@ -470,31 +578,53 @@ class QwenRouter(GeminiRouter):
         scope = None
         scope_answer = ""
         require_first_tool = False
+        continuing = False  # The request carries on with the conversation robot.
+        named_by_model = False
         if not history and len(skills) > 1:
-            scope, scope_answer = self._select_scope(
-                command, skills, glasses_available or model_frame is not None, timeout)
+            scope, scope_answer, named_by_model = self._select_scope(
+                command, skills,
+                glasses_available or model_frame is not None or frame_wait is not None, timeout,
+                current_robot if not named_targets else None)
+            if (not named_targets and named_by_model and any(
+                skill.identifier == scope and visual_skill(skill) for skill in skills
+            )):
+                named_targets = (scope,)
+                model_frame = None
+                continuing = True
             if len(named_targets) == 1 and scope in {"glasses_view", "robot_view"}:
                 scope = named_targets[0]
+            elif not named_targets and scope == current_robot:
+                continuing = True
+                model_frame = None
+            elif not named_targets and any(
+                skill.identifier == scope and visual_skill(skill) for skill in skills
+            ):
+                # The request never named this robot, so the camera has to confirm it.
+                scope = "robot_view"
             record_event("model_scope", {"scope": scope, "skill": scope if scope not in {
                 "conversation", "glasses_view", "robot_view", "all"} else None})
             if scope == "conversation":
                 if scope_answer:
                     return {"answer": scope_answer}
                 skills = []
-            elif scope in {"glasses_view", "robot_view"}:
+            elif scope == "robot_view":
+                call = {"type": "function_call", "id": "identify_" + uuid4().hex,
+                        "name": "identify_device", "arguments": {}}
+                return {**call, "history": [
+                    *previous_turn_steps(recent_turns),
+                    {"type": "user_input", "content": [{"type": "text", "text": command}]}, call]}
+            elif scope == "glasses_view":
                 skills = [skill for skill in skills if visual_skill(skill)]
             elif scope != "all":
                 skills = [skill for skill in skills if skill.identifier == scope]
                 require_first_tool = bool(skills)
-            if frame_wait and not named_targets and (scope in {"glasses_view", "robot_view"} or
-                               (scope != "conversation" and glasses_available and
-                                not named_targets)):
+            if frame_wait and not named_targets and not continuing and glasses_available:
                 model_frame = self._model_image(frame_wait())
         elif history and len(skills) > 1:
             previous_calls = [item for item in history if item.get("type") == "function_call"]
             last_call = previous_calls[-1] if previous_calls else None
             if last_call and last_call.get("name") == "identify_device":
-                target = last_call.get("arguments", {}).get("target")
+                target = identified_robot(history, skills)
                 skills = [skill for skill in skills if skill.identifier == target]
             elif last_call:
                 owners = {
@@ -502,29 +632,14 @@ class QwenRouter(GeminiRouter):
                     for skill in skills for tool in skill.tool_schemas
                 }
                 owner = owners.get(last_call.get("name"))
+                continuing = owner is not None and owner == current_robot
                 if owner:
                     skills = [skill for skill in skills if skill.identifier == owner]
         tools = [schema for skill in skills for schema in skill.tool_schemas]
-        visual = [skill.identifier for skill in skills if visual_skill(skill)]
-        if skills and visual and not named_targets and (glasses_available or frame is not None):
-            tools.append({"type": "function", "name": "identify_device",
-                              "description": "Identify one clearly visible registered robot in the current glasses frame. "
-                                             "Use unclear if no single robot can be identified.",
-                          "parameters": {"type": "object", "properties": {
-                              "target": {"type": "string", "enum": [*visual, "unclear"]},
-                              "answer": {"type": "string"}}, "required": ["target", "answer"]}})
-            if glasses_available:
-                tools.append({"type": "function", "name": "request_camera_view",
-                              "description": "Read a fresh frame from the user's glasses camera.",
-                              "parameters": {"type": "object", "properties": {}}})
-        elif not skills and not history and command and glasses_available:
-            if scope == "glasses_view":
-                tools.append({"type": "function", "name": "request_camera_view",
-                              "description": "Read a fresh frame from the user's glasses camera.",
-                              "parameters": {"type": "object", "properties": {}}})
-        if scope == "robot_view" and model_frame is not None and not history:
-            tools = [tool for tool in tools if tool["name"] == "identify_device"]
-            require_first_tool = bool(tools)
+        tools += glasses_tools(command, all_skills if skills and not continuing else [], history,
+                               glasses_available=glasses_available, frame=model_frame)
+        if not skills and not history and glasses_available and scope == "glasses_view":
+            tools.append(CAMERA_TOOL)
         streams = ", ".join(resource["name"] for skill in skills
                             for resource in getattr(skill, "stream_resources", ())
                             if resource.get("name"))
@@ -532,6 +647,7 @@ class QwenRouter(GeminiRouter):
                   "(connection state is not target selection).\n"
                   f"Robots named in this request: {', '.join(named_targets) or 'none'}. "
                   "Use a named robot's tools for its robot requests.\n"
+                  f"{conversation_robot_line(current_robot)}"
                   f"Most recent camera viewpoint: {recent_view or 'none'}. "
                   "This identifies the source of the previous view, not a current image.\n"
                   f"Glasses camera available: {glasses_available}.\n"
@@ -540,14 +656,18 @@ class QwenRouter(GeminiRouter):
         if not history:
             content = [{"type": "text", "text": command}]
             if model_frame is not None:
-                if visual and not named_targets:
-                    content.append({"type": "text", "text": "Current glasses frame to identify:"})
                 content.append({"type": "image", "data": base64.b64encode(model_frame).decode(),
                                 "mime_type": "image/jpeg"})
-                if visual and not named_targets:
-                    content.extend(reference_parts(skills))
             history = [*previous_turn_steps(recent_turns),
                        {"type": "user_input", "content": content}]
+        decision = self._generate(prompt, history, tools, timeout,
+                                  require_tool=require_first_tool)
+        if decision and named_by_model and len(named_targets) == 1:
+            decision["selected_robot"] = named_targets[0]
+        return decision
+
+    def _generate(self, prompt: str, history: list[dict], tools: list[dict],
+                  timeout: float, *, require_tool: bool = False) -> dict | None:
         messages: list[dict] = [{"role": "system", "content": prompt}]
         for item in history:
             kind = item.get("type")
@@ -586,7 +706,7 @@ class QwenRouter(GeminiRouter):
             payload["tools"] = [{"type": "function", "function": {
                 "name": tool["name"], "description": tool["description"],
                 "parameters": tool["parameters"]}} for tool in tools]
-            if require_first_tool:
+            if require_tool:
                 payload["tool_choice"] = "required"
         message = self._complete(payload, timeout)
         progress = message.get("content") or ""
@@ -639,6 +759,11 @@ class VoiceAgent:
         self.session_id: str | None = None
         self.wake_until = 0.0
         self.wake_prefix_until = 0.0
+        self.conversation_until = 0.0
+        self.wake_only_pending = False
+        self.last_reply = ""
+        self.conversation_robot: str | None = None
+        self.conversation_robot_at = 0.0
         self.last_command = ""
         self.last_at = 0.0
         self.recent_turns: deque[tuple[str, str]] = deque(maxlen=3)
@@ -674,6 +799,9 @@ class VoiceAgent:
             self.active_visual_device = None
             self.recent_view = None
             self.recent_turns.clear()
+            self.conversation_robot = None
+            self.conversation_until = 0.0
+            self.wake_only_pending = False
             if current:
                 print(f"Glasses session connected: {current}", flush=True)
                 self._warm_router(current)
@@ -697,33 +825,40 @@ class VoiceAgent:
 
         threading.Thread(target=run, daemon=True, name="router-warm-up").start()
 
-    def _speak(self, message: str, *, audio: bool = True) -> None:
+    def _speak(self, message: str, *, audio: bool = True, final: bool = True) -> None:
         print(console_safe(f"AGENT: {message}"), flush=True)
+        if final:
+            self.last_reply = message
         if not audio or not self.feedback or not self.session_id:
             return
         try:
-            self.feedback_queue.put_nowait((self.session_id, spoken_reply(message)))
+            self.feedback_queue.put_nowait((self.session_id, spoken_reply(message), final))
         except queue.Full:
             print("Glasses feedback queue full; dropping reply", flush=True)
 
     def _deliver_feedback(self) -> None:
         while True:
-            session_id, message = self.feedback_queue.get()
+            session_id, message, final = self.feedback_queue.get()
             try:
-                self._send_feedback(session_id, message)
+                self._send_feedback(session_id, message, final=final)
             finally:
                 self.feedback_queue.task_done()
 
-    def _send_feedback(self, session_id: str, message: str) -> None:
+    def _send_feedback(self, session_id: str, message: str, *, final: bool = True) -> None:
         request = Request(
             f"{relay_url()}/control/{session_id}/speak",
-            data=json.dumps({"text": message}).encode(),
+            data=json.dumps({"text": message, "final": final}).encode(),
             method="POST",
             headers={"Content-Type": "application/json"},
         )
         try:
             with urlopen(request, timeout=50) as response:
                 result = json.load(response)
+            if (final and self._active_cancel is None and self.session_id == session_id
+                    and self.conversation_until > 0):
+                grace = (PHONE_SPEECH_GRACE_SECONDS
+                         if getattr(self, "speech_backend", "") == "meta_dat" else 0)
+                self.conversation_until = time.monotonic() + CONVERSATION_IDLE_SECONDS + grace
             print(f"Glasses feedback: {result.get('status', 'unknown')}", flush=True)
             record_event("agent_log", {"level": "info", "stage": "feedback",
                                        "status": result.get("status", "unknown")})
@@ -772,6 +907,16 @@ class VoiceAgent:
         except (OSError, RuntimeError) as error:
             raise CameraUnavailable(str(error)) from error
 
+    def _discuss_robot(self, robot: str | None) -> None:
+        self.conversation_robot = robot
+        self.conversation_robot_at = time.monotonic()
+
+    def _current_robot(self) -> str | None:
+        """Return the robot this conversation is about, while it is still recent."""
+        if time.monotonic() - self.conversation_robot_at > CONVERSATION_ROBOT_SECONDS:
+            return None
+        return self.conversation_robot
+
     def _connected_device(self) -> str | None:
         if self.active_visual_device and any(
             skill.identifier == self.active_visual_device and skill.connected for skill in self.skills
@@ -790,30 +935,41 @@ class VoiceAgent:
             if begin_workflow is not None:
                 begin_workflow()
         recent_turns = tuple(self.recent_turns)
+        named_targets = named_visual_targets(command_text, self.skills)
+        if named_targets:
+            self._discuss_robot(named_targets[0] if len(named_targets) == 1 else None)
+        current_robot = None if named_targets else self._current_robot()
+        if current_robot:
+            self._discuss_robot(current_robot)
+        resolved_robot: str | None = None
         identified_target: dict[str, str | None] = {"name": None}
         selected_frame: bytes | None = None
-        progress_count = 0
+        speaker = (ProgressSpeaker(lambda text: self._speak(text, final=False), cancel)
+                   if from_glasses else None)
+
         def await_frame():
             nonlocal selected_frame
             selected_frame = frame_wait() if frame_wait is not None else None
             return selected_frame
         def emit(kind: str, data: dict) -> None:
-            nonlocal progress_count
             if kind == "workflow_started":
                 self._trace_run_id = data["run_id"]
             record_event(kind, trace_value({**data, "run_id": data.get("run_id", self._trace_run_id)}))
-            if (kind == "workflow_progress" and from_glasses and not cancel.is_set()
-                    and progress_count < 3):
-                progress = limit_agent_words(clean_agent_text(data["text"]), maximum=24)
-                if progress:
-                    progress_count += 1
-                    self._speak(progress)
+            if speaker is None:
+                return
+            if kind == "model_decision":
+                speaker.next_step()
+            elif kind == "workflow_progress" and not is_technical(data["text"]):
+                speaker.update(clean_agent_text(data["text"]), significant=data["significant"])
 
         def decide(view, history, timeout):
+            nonlocal resolved_robot
             route_options = {"frame_wait": await_frame} if (
                 isinstance(self.router, QwenRouter) and not history and frame_wait is not None
-                and not named_visual_targets(command_text, self.skills)
+                and not named_targets
             ) else {}
+            if resolved_robot or current_robot:
+                route_options["current_robot"] = resolved_robot or current_robot
             decision = self.router.route(
                 command_text, self.skills, connected=self._connected_device(), frame=view,
                 history=history, timeout=timeout,
@@ -823,6 +979,12 @@ class VoiceAgent:
                 recent_turns=recent_turns,
                 **route_options,
             )
+            selected = decision.get("selected_robot") if decision else None
+            if selected and any(skill.identifier == selected and visual_skill(skill)
+                                for skill in self.skills):
+                resolved_robot = selected
+                identified_target["name"] = selected
+                self._discuss_robot(selected)
             if decision and decision.get("answer") and not decision.get("calls"):
                 for skill in self.skills:
                     check = getattr(skill, "supports_reply", None)
@@ -830,21 +992,55 @@ class VoiceAgent:
                         return {"unverified_action": True}
             return decision
 
-        return self.flow.run(
-            cancel=cancel, frame=frame, emit=emit,
-            completion_required=lambda: any(
-                getattr(skill, "needs_visual_completion", False) for skill in self.skills
-            ),
-            decide=decide,
-            execute=lambda decision, view: self._apply_decision(
-                decision, view or selected_frame, command_text, cancel, from_glasses=from_glasses,
-                identified_target=identified_target,
-            ),
-        )
+        with speaker or nullcontext():
+            return self.flow.run(
+                cancel=cancel, frame=frame, emit=emit,
+                completion_required=lambda: any(
+                    getattr(skill, "needs_visual_completion", False) for skill in self.skills
+                ),
+                decide=decide,
+                execute=lambda decision, view: self._apply_decision(
+                    decision, view or selected_frame, command_text, cancel, from_glasses=from_glasses,
+                    identified_target=identified_target,
+                    current_robot=resolved_robot or current_robot,
+                    frame_wait=await_frame if frame_wait is not None else None,
+                ),
+            )
+
+    def _identify_device(
+        self, frame: bytes | None, *, from_glasses: bool, frame_wait=None,
+        identified_target: dict[str, str | None] | None = None,
+    ) -> str:
+        """Find the robot in the wearer's view without contacting any robot."""
+        if frame is None and frame_wait is not None:
+            frame = frame_wait()
+        try:
+            if frame is None and from_glasses:
+                frame = self._camera_frame()
+        except CameraUnavailable as error:
+            record_event("agent_error", {"stage": "camera", "message": str(error)})
+        if frame is None:
+            return ToolFailure("I couldn't get a camera view. Which robot do you mean? "
+                               "Say its name or look at it while speaking.")
+        try:
+            target = self.router.identify(frame, self.skills)
+        except GeminiError as error:
+            record_event("agent_error", {"stage": "identify", "message": str(error)})
+            return ToolFailure("I couldn't check the camera view. Say the robot's name instead.")
+        skill = next((skill for skill in self.skills if skill.identifier == target), None)
+        if skill is None:
+            return ToolFailure("I couldn't tell which robot that is. Which robot do you mean?")
+        if skill.connected:
+            self.active_visual_device = skill.identifier
+        if identified_target is not None:
+            identified_target["name"] = skill.identifier
+        self._discuss_robot(skill.identifier)
+        return IDENTIFIED.format(skill.identifier)
 
     def _apply_decision(
         self, decision: dict, frame: bytes | None, command_text: str, cancel: threading.Event,
         *, from_glasses: bool, identified_target: dict[str, str | None] | None = None,
+        frame_wait=None, current_robot: str | None = None,
     ) -> tuple[str, bytes | tuple[tuple[str, bytes], ...] | None]:
         if from_glasses and self.feedback:
             session_id = self.session_id
@@ -874,26 +1070,11 @@ class VoiceAgent:
                     "I couldn't get a fresh camera view. Say the robot's name or "
                     "look at it while speaking."
                 ), None
-        if name == "identify_device" and frame:
-            if arguments.get("target") == "unclear":
-                return "I couldn't identify one robot in this frame. Which robot do you mean?", None
-            named_targets = named_visual_targets(command_text, self.skills)
-            if (len(named_targets) == 1
-                    and arguments.get("target") != named_targets[0]):
-                return (
-                    f"The request names {named_targets[0]}. Identify that robot, "
-                    "or answer from its skill.",
-                    None,
-                )
-            skill = next((skill for skill in self.skills if skill.identifier == arguments.get("target")
-                          and visual_skill(skill)), None)
-            answer = arguments.get("answer")
-            if skill and isinstance(answer, str):
-                if skill.connected:
-                    self.active_visual_device = skill.identifier
-                if identified_target is not None:
-                    identified_target["name"] = skill.identifier
-                return answer[:160], None
+        if name == "identify_device":
+            return self._identify_device(
+                frame, from_glasses=from_glasses, frame_wait=frame_wait,
+                identified_target=identified_target,
+            ), None
         if not isinstance(name, str) or name not in self.tools:
             return ToolFailure("That action is unavailable. Please try again."), None
         skill, schema = self.tools[name]
@@ -906,9 +1087,9 @@ class VoiceAgent:
                 "from that robot's skill.",
                 None,
             )
-        if visual_skill(skill) and not named_targets and (
-            identified_target is None or identified_target["name"] != skill.identifier
-        ):
+        # A camera identification in this request outranks the conversation robot.
+        target = (identified_target or {}).get("name") or current_robot
+        if visual_skill(skill) and not named_targets and target != skill.identifier:
             if frame is None:
                 return ToolFailure(
                     "Which robot do you mean? Say its name or look at it while speaking."
@@ -945,32 +1126,84 @@ class VoiceAgent:
 
     def command_from_transcript(self, transcript: str) -> str | None:
         """Apply the wake gate as final transcripts arrive, before queueing commands."""
+        self._refresh_session()
         transcript = transcript.strip()
         if not transcript:
             return None
+        now = time.monotonic()
+        self.wake_only_pending = False
+        if now >= self.conversation_until and now >= self.wake_until:
+            self.conversation_robot = None  # The previous conversation has expired.
         wake_match = WAKE.match(transcript)
         if wake_match:
             command_text = transcript[wake_match.end() :].strip()
-            self.wake_until = time.monotonic() + 3
+            self.wake_until = now + 3
             if not command_text:
+                self.conversation_until = now + CONVERSATION_IDLE_SECONDS * 2
+                self.wake_only_pending = True
                 return None
         elif WAKE_START.fullmatch(transcript.strip()):
-            self.wake_prefix_until = time.monotonic() + 3
+            self.wake_prefix_until = now + 3
             return None
-        elif time.monotonic() < self.wake_prefix_until and (
+        elif now < self.wake_prefix_until and (
             glasses_match := GLASSES_PREFIX.match(transcript.strip())
         ):
             command_text = transcript[glasses_match.end() :].strip()
-            self.wake_until = time.monotonic() + 3
+            self.wake_until = now + 3
             if not command_text:
+                self.conversation_until = now + CONVERSATION_IDLE_SECONDS * 2
+                self.wake_only_pending = True
                 return None
-        elif time.monotonic() < self.wake_until:
+        elif now < self.wake_until or now < self.conversation_until:
             command_text = transcript
         else:
             return None
+        self.conversation_until = now + CONVERSATION_PROCESSING_SECONDS
         self.wake_until = 0.0
         self.wake_prefix_until = 0.0
         return command_text
+
+    def start_conversation(self) -> None:
+        """Prompt after a wake-only utterance without invoking a robot workflow."""
+        self.wake_only_pending = False
+        self.conversation_until = time.monotonic() + CONVERSATION_IDLE_SECONDS * 2
+        greeting = "Hi, what would you like to do?"
+        self._speak(greeting)
+        record_event("response", {"text": greeting, "source": "wake"})
+
+    def wants_to_end(self, text: str) -> bool:
+        """Let the model judge whether the wearer is done; keep listening when it cannot."""
+        check = getattr(self.router, "ends_conversation", None)
+        if check is None:
+            return False
+        started = time.monotonic()
+        try:
+            ended = check(text, self.last_reply, CLOSING_CHECK_SECONDS) is True
+        except (OSError, RuntimeError, ValueError) as error:
+            record_event("agent_error", {"stage": "closing", "message": str(error)})
+            return False
+        record_event("closing_check", {"text": text, "ended": ended,
+                                       "duration_ms": round((time.monotonic() - started) * 1000)})
+        return ended
+
+    def end_conversation(self) -> None:
+        """End one voice interaction while retaining the glasses and robot connections."""
+        with self._run_lock:
+            self._command_epoch += 1
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+        self.conversation_until = 0.0
+        self.wake_until = 0.0
+        self.wake_prefix_until = 0.0
+        self.wake_only_pending = False
+        self.recent_turns.clear()
+        self.conversation_robot = None
+        self.active_visual_device = None
+        self.recent_view = None
+        self.last_command = ""
+        farewell = "You're welcome. Say Hey Glasses when you need me."
+        self._speak(farewell)
+        record_event("conversation_closed", {"source": "voice", "text": farewell})
 
     @property
     def command_epoch(self) -> int:
@@ -1004,9 +1237,9 @@ class VoiceAgent:
                         })
                         results.append(f"I couldn't confirm the stop for {skill.identifier}.")
                 reply = " ".join(results) if results else (
-                    "Workflow stopped." if running else "No robot is connected."
+                    STOPPED if running else "Okay."
                 )
-                reply = limit_agent_words(clean_agent_text(reply))
+                reply = limit_agent_words(clean_agent_text(explain_failure(reply)))
                 self.recent_turns.append(("stop", reply))
                 self._speak(reply, audio=audio)
                 record_event("response", {"text": reply})
@@ -1026,6 +1259,9 @@ class VoiceAgent:
             return None
         if normalize(command_text) in STOP_COMMANDS:
             return self.request_stop()
+        if self.wants_to_end(command_text):
+            self.end_conversation()
+            return "You're welcome. Say Hey Glasses when you need me."
         return self.handle_command(command_text, epoch=self.command_epoch)
 
     def handle_text(self, text: str) -> str | None:
@@ -1070,24 +1306,26 @@ class VoiceAgent:
             message = self._dispatch(command, command_text, cancel, from_glasses=from_glasses,
                                      frame=frame, frame_wait=frame_wait)
         except GeminiError as error:
-            message = str(error)
-            record_event("agent_error", {"stage": "gemini", "message": message})
+            message = MODEL_TROUBLE
+            record_event("agent_error", {"stage": "gemini", "message": str(error)})
         except CameraUnavailable as error:
             message = "I need a live camera view to identify the robot."
             record_event("agent_error", {"stage": "camera", "message": str(error)})
         except Exception as error:
             print(f"Agent command error: {type(error).__name__}", flush=True)
             record_event("agent_error", {"stage": "dispatch", "error": type(error).__name__})
-            message = "I could not process that command. Check the agent activity log."
+            message = "Something went wrong. Please try again."
         finally:
             with self._run_lock:
                 self._active_cancel = None
         if cancel.is_set():
-            message = "Workflow stopped."
+            message = STOPPED
         else:
-            message = limit_agent_words(clean_agent_text(message))
+            explain = explain_failure if isinstance(message, ToolFailure) else plain_answer
+            message = limit_agent_words(clean_agent_text(explain(message)))
             self._speak(message, audio=from_glasses)
-        self.recent_turns.append((command_text, message))
+        if epoch == self.command_epoch:
+            self.recent_turns.append((command_text, message))
         record_event("response", {
             "run_id": self._trace_run_id, "text": message, "source": source,
             "duration_ms": round((time.monotonic() - started) * 1000),
